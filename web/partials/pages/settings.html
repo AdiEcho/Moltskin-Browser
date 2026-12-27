@@ -712,13 +712,127 @@
           </div>
 
           <div class="panel" data-st-cat="ai">
-            <div class="panel-head st-panel-head">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap">
               <span class="st-head-title"><span class="st-head-ico" data-tone="violet" aria-hidden="true"><svg class="i"><use href="#i-puzzle"/></svg></span><span>外部 AI Agent 接入</span></span>
-              <button class="btn small primary" type="button" id="installAllAgentSkillsBtn">一键安装 Skill</button>
+              <div class="ai-sec-head-actions">
+                <select class="select" id="agentMcpToolsetSelect" aria-label="默认 MCP 权限档位" style="width:auto;min-width:196px;height:30px">
+                  <option value="safe" selected>最小权限（推荐 · 仅页面操控）</option>
+                  <option value="core">标准开发（含 JS 执行与抓包）</option>
+                  <option value="full">完整权限（含 Cookie 管理）</option>
+                </select>
+                <button class="btn small primary" type="button" id="installAllAgentSkillsBtn">一键安全接入</button>
+              </div>
             </div>
             <div class="panel-body">
-              <div class="st-row-desc" style="margin-bottom:10px">安装 <span class="mono">moltskin-browser</span> Skill 后，Claude Code、Codex、Antigravity、Cursor 可通过隔离世界与拟人节奏直接驱动多环境浏览器，与内置 AI 中控互不冲突。</div>
+              <div class="st-row-desc" style="margin-bottom:10px;max-width:none">安装 moltskin-browser Skill 与受限 MCP 令牌后，Claude Code、Codex、Antigravity、Cursor 可直接操控多环境浏览器；默认签发独立可撤销的 msk_ 令牌，无法读取密码库、API Key 或导出 Cookie。</div>
               <div id="agentSkillsList" class="km-list"></div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai" id="aiSecurityPanelCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="green" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span><span>外部 AI 安全权限与令牌管理</span></span>
+              <span class="st-panel-sub">最小权限隔离 · 凭据硬拦截 · 敏感窗口保护</span>
+            </div>
+            <div class="panel-body">
+              <div class="st-list">
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">禁止外部 AI 访问凭据与备份接口 <span class="st-rec-pill">推荐</span></span>
+                    <span class="st-row-desc">无论外部 AI 使用何种令牌，均强制拦截密码库明文读取、Cookie 导出、备份还原、主密钥轮换与令牌签发接口</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiBlockSecretRoutes" tabindex="-1"><option value="true">是</option><option value="false">否</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sAiBlockSecretRoutes" data-ai-sec-key="ai_block_external_secret_routes" aria-label="禁止外部 AI 访问凭据与备份接口"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">自动脱敏网页快照中的密钥与密码 <span class="st-rec-pill">推荐</span></span>
+                    <span class="st-row-desc">向外部 AI 返回页面快照前，自动遮蔽页面中出现的 API Key、GitHub/AWS 密钥、Bearer 令牌与私钥，密码框始终显示 ***</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiRedactPageSecrets" tabindex="-1"><option value="true">是</option><option value="false">否</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sAiRedactPageSecrets" data-ai-sec-key="ai_redact_page_secrets" aria-label="自动脱敏网页快照中的密钥与密码"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">禁止外部 AI 操作默认主浏览器</span>
+                    <span class="st-row-desc">开启后外部 AI 无法读取或操控你的个人默认主浏览器，仅可操作指定的独立指纹窗口</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiProtectDefaultBrowser" tabindex="-1"><option value="false">否</option><option value="true">是</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="false" data-bind-select="sAiProtectDefaultBrowser" data-ai-sec-key="ai_protect_default_browser" aria-label="禁止外部 AI 操作默认主浏览器"></button>
+                </div>
+              </div>
+
+              <div class="ai-sec-section">
+                <div class="ai-sec-section-head">
+                  <div>
+                    <div class="st-row-label">敏感窗口 AI 隔离锁 <span class="ai-sec-count" id="aiBlockedProfilesCount" data-no-i18n>0</span></div>
+                    <div class="st-row-desc">勾选的窗口将禁止任何外部 MCP / CLI 智能体启动、读取页面或操控（适合网银、交易所与主力私号）</div>
+                  </div>
+                </div>
+                <div class="ai-lock-chips" id="aiBlockedProfilesList"></div>
+              </div>
+
+              <div class="ai-sec-section">
+                <div class="ai-sec-section-head">
+                  <div>
+                    <div class="st-row-label">受限访问令牌 <span class="ai-sec-count mono" data-no-i18n>msk_</span></div>
+                    <div class="st-row-desc">每个外部工具独立签发、按权限域与窗口白名单隔离，随时一键撤销；主令牌与大模型 API Key 永不写入外部配置</div>
+                  </div>
+                  <button class="btn small" type="button" id="aiRefreshTokensBtn">刷新令牌</button>
+                </div>
+
+                <div class="ai-tok-list" id="aiScopedTokensList"></div>
+
+                <div class="ai-mint-box" id="aiMintTokenForm">
+                  <div class="ai-mint-title">签发新受限令牌</div>
+                  <div class="ai-mint-grid">
+                    <div class="field">
+                      <label for="aiNewTokenName">令牌名称</label>
+                      <input class="input" id="aiNewTokenName" maxlength="80" spellcheck="false" placeholder="例如：Claude Code 运营专用">
+                    </div>
+                    <div class="field">
+                      <label for="aiNewTokenExpiry">有效期</label>
+                      <select class="select" id="aiNewTokenExpiry">
+                        <option value="2592000" selected>30 天有效（推荐）</option>
+                        <option value="604800">7 天有效</option>
+                        <option value="86400">24 小时有效</option>
+                        <option value="0">长期有效（手动撤销）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="ai-mint-row">
+                    <span class="ai-cfg-label">权限范围</span>
+                    <div class="ai-mint-scopes" id="aiNewTokenScopes">
+                      <label class="ai-scope-check"><input type="checkbox" value="browser-control" checked><span>页面操控（推荐）</span></label>
+                      <label class="ai-scope-check"><input type="checkbox" value="evaluate"><span>JS 执行与抓包</span></label>
+                      <label class="ai-scope-check"><input type="checkbox" value="cookies"><span>Cookie 读写</span></label>
+                    </div>
+                  </div>
+
+                  <div class="ai-mint-row">
+                    <span class="ai-cfg-label">限定可访问窗口（留空则允许全部未锁定窗口）</span>
+                    <div class="ai-lock-chips is-compact" id="aiNewTokenProfilesList"></div>
+                  </div>
+
+                  <div class="ai-mint-foot">
+                    <button class="btn small primary" type="button" id="aiMintTokenBtn">签发受限令牌</button>
+                  </div>
+                </div>
+
+                <div class="ai-minted-out" id="aiMintedTokenBox" hidden>
+                  <div class="ts-locks-head">
+                    <strong>新令牌已签发（明文仅显示一次，请立即复制保存）</strong>
+                    <button class="btn small ghost" type="button" id="aiMintedTokenCloseBtn">收起</button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center">
+                    <input class="input mono" id="aiMintedTokenInput" readonly dir="ltr" style="font-size:12px;flex:1;min-width:0">
+                    <button class="btn small primary" type="button" id="aiMintedTokenCopyBtn">复制令牌</button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 

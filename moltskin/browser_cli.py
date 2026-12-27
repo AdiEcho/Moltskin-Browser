@@ -2668,40 +2668,101 @@ def _write_cli_wrapper(bin_path: Path, module_name: str) -> None:
         bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _is_mcp_configured(agent_id: str, cfg_path: Path) -> bool:
+def _normalize_mcp_toolset(toolset: str | None, *, default: str = "safe") -> str:
+    val = str(toolset or "").strip().lower()
+    if val in ("safe", "core", "full"):
+        return val
+    return default
+
+
+def _inspect_mcp_config(agent_id: str, cfg_path: Path) -> dict[str, Any]:
+    empty = {"installed": False, "toolset": "", "scoped": False, "token_prefix": ""}
     if not cfg_path.is_file():
-        return False
+        return empty
     try:
         raw = cfg_path.read_text(encoding="utf-8")
     except OSError:
-        return False
+        return empty
     if agent_id == "codex":
-        return bool(re.search(r"^\s*\[mcp_servers\.moltskin\]\s*$", raw, re.MULTILINE))
+        m_sec = re.search(r"(?ms)^\[mcp_servers\.moltskin\]\s*\n(.*?)(?=^\[|\Z)", raw)
+        if not m_sec:
+            return empty
+        body = m_sec.group(1)
+        m_ts = re.search(r'"--toolset"\s*,\s*"(safe|core|full)"', body)
+        toolset = m_ts.group(1) if m_ts else "full"
+        m_env = re.search(r"(?ms)^\[mcp_servers\.moltskin\.env\]\s*\n(.*?)(?=^\[|\Z)", raw)
+        tok = ""
+        if m_env:
+            m_tok = re.search(r'^\s*MOLTSKIN_TOKEN\s*=\s*"([^"]+)"', m_env.group(1), re.MULTILINE)
+            if m_tok:
+                tok = m_tok.group(1).strip()
+        scoped = tok.startswith("msk_")
+        return {
+            "installed": True,
+            "toolset": toolset,
+            "scoped": scoped,
+            "token_prefix": tok[:12] if scoped else "",
+        }
     try:
         data = json.loads(raw) if raw.strip() else {}
     except ValueError:
-        return False
+        return empty
     servers = data.get("mcpServers") if isinstance(data, dict) else None
-    return isinstance(servers, dict) and "moltskin" in servers
+    entry = servers.get("moltskin") if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return empty
+    args_list = entry.get("args") if isinstance(entry.get("args"), list) else []
+    toolset = "full"
+    for i, item in enumerate(args_list):
+        if item == "--toolset" and i + 1 < len(args_list):
+            cand = str(args_list[i + 1]).strip().lower()
+            if cand in ("safe", "core", "full"):
+                toolset = cand
+            break
+    env_dict = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    tok = str(env_dict.get("MOLTSKIN_TOKEN") or "").strip()
+    scoped = tok.startswith("msk_")
+    return {
+        "installed": True,
+        "toolset": toolset,
+        "scoped": scoped,
+        "token_prefix": tok[:12] if scoped else "",
+    }
 
 
-def _build_mcp_server_entry(home: Path, *, toolset: str = "core", auto_start: bool = True) -> dict[str, Any]:
+def _is_mcp_configured(agent_id: str, cfg_path: Path) -> bool:
+    return bool(_inspect_mcp_config(agent_id, cfg_path)["installed"])
+
+
+def _build_mcp_server_entry(
+    home: Path,
+    *,
+    toolset: str = "safe",
+    auto_start: bool = True,
+    token: str | None = None,
+) -> dict[str, Any]:
     mcp_bin = _mcp_bin_path(home)
     if not mcp_bin.exists():
         _write_cli_wrapper(mcp_bin, "moltskin.services.core.mcp_server")
-    args = ["--toolset", "full" if toolset == "full" else "core"]
+    eff_toolset = _normalize_mcp_toolset(toolset, default="safe")
+    args = ["--toolset", eff_toolset]
     if auto_start:
         args.append("--auto-start")
-    return {"command": str(mcp_bin), "args": args}
+    entry: dict[str, Any] = {"command": str(mcp_bin), "args": args}
+    clean_tok = str(token or "").strip()
+    if clean_tok:
+        entry["env"] = {"MOLTSKIN_TOKEN": clean_tok}
+    return entry
 
 
-def _mcp_command_preview(home: Path) -> str:
+def _mcp_command_preview(home: Path, *, toolset: str = "safe") -> str:
     mcp_bin = _mcp_bin_path(home)
+    eff_toolset = _normalize_mcp_toolset(toolset, default="safe")
     if mcp_bin.exists():
-        return f'claude mcp add moltskin -- "{mcp_bin}" --toolset core --auto-start'
+        return f'claude mcp add moltskin -- "{mcp_bin}" --toolset {eff_toolset} --auto-start'
     py_exec = _find_python_executable()
     mcp_script = ROOT / "moltskin" / "services" / "core" / "mcp_server.py"
-    return f'claude mcp add moltskin -- "{py_exec}" "{mcp_script}" --toolset core --auto-start'
+    return f'claude mcp add moltskin -- "{py_exec}" "{mcp_script}" --toolset {eff_toolset} --auto-start'
 
 
 def detect_agent_skills(home: Path | None = None) -> dict[str, Any]:
@@ -2731,7 +2792,11 @@ def detect_agent_skills(home: Path | None = None) -> dict[str, Any]:
                 outdated = False
         mcp_cfg = mcp_paths.get(aid)
         mcp_supported = bool(meta.get("mcp_format")) and mcp_cfg is not None
-        mcp_installed = _is_mcp_configured(aid, mcp_cfg) if (mcp_supported and mcp_cfg is not None) else False
+        mcp_info = (
+            _inspect_mcp_config(aid, mcp_cfg)
+            if (mcp_supported and mcp_cfg is not None)
+            else {"installed": False, "toolset": "", "scoped": False, "token_prefix": ""}
+        )
         agents.append(
             {
                 "id": aid,
@@ -2743,7 +2808,10 @@ def detect_agent_skills(home: Path | None = None) -> dict[str, Any]:
                 "skill_path": str(dest),
                 "extra_skill_paths": [str(p) for p in extra_list],
                 "mcp_supported": mcp_supported,
-                "mcp_installed": mcp_installed,
+                "mcp_installed": bool(mcp_info["installed"]),
+                "mcp_toolset": str(mcp_info["toolset"]),
+                "mcp_scoped": bool(mcp_info["scoped"]),
+                "mcp_token_prefix": str(mcp_info["token_prefix"]),
                 "mcp_config_path": str(mcp_cfg) if mcp_cfg is not None else "",
             }
         )
@@ -2899,45 +2967,70 @@ def install_skills(
     }
 
 
+def resolve_mcp_target_agents(
+    *,
+    targets: list[str] | None = None,
+    home: Path | None = None,
+) -> list[str]:
+    """Return the exact agent IDs that ``install_mcp_configs`` will configure."""
+    h = home or Path.home()
+    mcp_paths = default_mcp_config_paths(h)
+    meta_by_id = {m["id"]: m for m in AGENT_META}
+    if targets:
+        return [k for k in mcp_paths if k in targets]
+    return [
+        k
+        for k in mcp_paths
+        if (h / meta_by_id[k]["home_dir"]).exists()
+        or any((h / d).exists() for d in meta_by_id[k].get("alt_home_dirs", ()))
+        or k in ("claude", "codex", "antigravity")
+    ]
+
+
 def install_mcp_configs(
     *,
     targets: list[str] | None = None,
     home: Path | None = None,
     toolset: str = "core",
     auto_start: bool = True,
+    tokens_by_agent: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Safely register Moltskin MCP server into Antigravity, Codex, Claude Code, Cursor & Windsurf configs."""
     h = home or Path.home()
     mcp_paths = default_mcp_config_paths(h)
-    meta_by_id = {m["id"]: m for m in AGENT_META}
-    if targets:
-        selected = {k: mcp_paths[k] for k in targets if k in mcp_paths}
-    else:
-        selected = {
-            k: v
-            for k, v in mcp_paths.items()
-            if (h / meta_by_id[k]["home_dir"]).exists()
-            or any((h / d).exists() for d in meta_by_id[k].get("alt_home_dirs", ()))
-            or k in ("claude", "codex", "antigravity")
-        }
+    selected_ids = resolve_mcp_target_agents(targets=targets, home=h)
+    selected = {k: mcp_paths[k] for k in selected_ids if k in mcp_paths}
+    eff_toolset = _normalize_mcp_toolset(toolset, default="core")
+    tok_map = tokens_by_agent or {}
 
-    entry = _build_mcp_server_entry(h, toolset=toolset, auto_start=auto_start)
+    base_entry = _build_mcp_server_entry(h, toolset=eff_toolset, auto_start=auto_start)
     configured: dict[str, str] = {}
     for aid, cfg_path in selected.items():
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        agent_tok = str(tok_map.get(aid) or tok_map.get("*") or "").strip()
+        agent_entry = _build_mcp_server_entry(
+            h, toolset=eff_toolset, auto_start=auto_start, token=agent_tok or None
+        )
         if aid == "codex":
             existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
-            args_toml = ", ".join(json.dumps(a) for a in entry["args"])
+            args_toml = ", ".join(json.dumps(a) for a in agent_entry["args"])
             block = (
                 "[mcp_servers.moltskin]\n"
-                f"command = {json.dumps(entry['command'])}\n"
+                f"command = {json.dumps(agent_entry['command'])}\n"
                 f"args = [{args_toml}]\n"
             )
+            if agent_tok:
+                block += (
+                    "\n[mcp_servers.moltskin.env]\n"
+                    f"MOLTSKIN_TOKEN = {json.dumps(agent_tok)}\n"
+                )
+            # Strip any prior [mcp_servers.moltskin] and [mcp_servers.moltskin.env] blocks idempotently
+            cleaned = re.sub(r"(?ms)^\[mcp_servers\.moltskin\.env\]\s*\n.*?(?=^\[|\Z)", "", existing)
             section_re = re.compile(r"(?ms)^\[mcp_servers\.moltskin\]\s*\n.*?(?=^\[|\Z)")
-            if section_re.search(existing):
-                updated = section_re.sub(block + "\n", existing, count=1)
+            if section_re.search(cleaned):
+                updated = section_re.sub(block + "\n", cleaned, count=1)
             else:
-                updated = existing.rstrip() + ("\n\n" if existing.strip() else "") + block
+                updated = cleaned.rstrip() + ("\n\n" if cleaned.strip() else "") + block
             cfg_path.write_text(updated, encoding="utf-8")
         else:
             data: dict[str, Any] = {}
@@ -2951,10 +3044,20 @@ def install_mcp_configs(
             if not isinstance(servers, dict):
                 servers = {}
                 data["mcpServers"] = servers
-            servers["moltskin"] = dict(entry)
+            servers["moltskin"] = dict(agent_entry)
             cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if agent_tok and sys.platform != "win32":
+            try:
+                cfg_path.chmod(0o600)
+            except OSError:
+                pass
         configured[aid] = str(cfg_path)
-    return {"configured": configured, "entry": entry}
+    return {
+        "configured": configured,
+        "entry": base_entry,
+        "toolset": eff_toolset,
+        "scoped_agents": sorted(aid for aid in configured if str(tok_map.get(aid) or tok_map.get("*") or "").startswith("msk_")),
+    }
 
 
 def uninstall_skills(
@@ -2983,7 +3086,8 @@ def uninstall_skills(
             try:
                 if name == "codex":
                     raw = cfg_path.read_text(encoding="utf-8")
-                    updated = re.sub(r"(?ms)^\[mcp_servers\.moltskin\]\s*\n.*?(?=^\[|\Z)", "", raw)
+                    updated = re.sub(r"(?ms)^\[mcp_servers\.moltskin\.env\]\s*\n.*?(?=^\[|\Z)", "", raw)
+                    updated = re.sub(r"(?ms)^\[mcp_servers\.moltskin\]\s*\n.*?(?=^\[|\Z)", "", updated)
                     if updated != raw:
                         cfg_path.write_text(updated.rstrip() + "\n", encoding="utf-8")
                         removed_mcp.append(str(cfg_path))
@@ -3434,13 +3538,60 @@ def _cmd_social(args: argparse.Namespace) -> int:
         raise ValueError(f"Unsupported social subcommand: {action}")
 
 
+def _scopes_for_mcp_toolset(toolset: str) -> list[str]:
+    mode = _normalize_mcp_toolset(toolset, default="safe")
+    if mode == "full":
+        return ["browser-control", "evaluate", "cookies"]
+    if mode == "core":
+        return ["browser-control", "evaluate"]
+    return ["browser-control"]
+
+
+def _best_effort_mint_cli_mcp_tokens(
+    targets: list[str] | None,
+    *,
+    toolset: str,
+    base_url: str | None = None,
+    token: str | None = None,
+) -> dict[str, str]:
+    """Best-effort minting of revocable least-privilege ``msk_`` tokens from local daemon during CLI install."""
+    agent_ids = resolve_mcp_target_agents(targets=targets)
+    if not agent_ids:
+        return {}
+    scopes = _scopes_for_mcp_toolset(toolset)
+    minted: dict[str, str] = {}
+    try:
+        with MoltskinClient(base_url=base_url, token=token, timeout=3.0) as client:
+            for aid in agent_ids:
+                res = client._request(
+                    "POST",
+                    "/auth/tokens",
+                    json={"name": f"MCP · {aid}", "scopes": scopes},
+                )
+                tok = str((res or {}).get("token") or "").strip()
+                if tok.startswith("msk_"):
+                    minted[aid] = tok
+    except Exception:  # noqa: BLE001 - daemon may be offline during pre-start install
+        return {}
+    return minted
+
+
 def _cmd_install_skills(args: argparse.Namespace) -> int:
     targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()] if args.targets else None
     result = install_skills(targets=targets, install_bin=not args.no_bin)
     if getattr(args, "with_mcp", False):
+        toolset = str(getattr(args, "toolset", "safe") or "safe")
+        tokens_map = (
+            {}
+            if getattr(args, "no_scoped_token", False)
+            else _best_effort_mint_cli_mcp_tokens(
+                targets, toolset=toolset, base_url=args.base_url, token=args.token
+            )
+        )
         result["mcp"] = install_mcp_configs(
             targets=targets,
-            toolset=str(getattr(args, "toolset", "core") or "core"),
+            toolset=toolset,
+            tokens_by_agent=tokens_map,
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -3448,10 +3599,19 @@ def _cmd_install_skills(args: argparse.Namespace) -> int:
 
 def _cmd_install_mcp(args: argparse.Namespace) -> int:
     targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()] if args.targets else None
+    toolset = str(getattr(args, "toolset", "safe") or "safe")
+    tokens_map = (
+        {}
+        if getattr(args, "no_scoped_token", False)
+        else _best_effort_mint_cli_mcp_tokens(
+            targets, toolset=toolset, base_url=args.base_url, token=args.token
+        )
+    )
     result = install_mcp_configs(
         targets=targets,
-        toolset=str(getattr(args, "toolset", "core") or "core"),
+        toolset=toolset,
         auto_start=not getattr(args, "no_auto_start", False),
+        tokens_by_agent=tokens_map,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -3699,13 +3859,15 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--targets", default="", help="Comma-separated subset: claude,codex,antigravity,cursor,windsurf,openclaw")
     p_inst.add_argument("--no-bin", action="store_true", help="Skip installing ~/.local/bin/moltskin-browser wrapper")
     p_inst.add_argument("--with-mcp", action="store_true", help="Also configure Moltskin MCP server for selected agents")
-    p_inst.add_argument("--toolset", default="core", choices=("core", "full"), help="MCP toolset when --with-mcp is set (default: core)")
+    p_inst.add_argument("--toolset", default="safe", choices=("safe", "core", "full"), help="MCP toolset when --with-mcp is set (default: safe)")
+    p_inst.add_argument("--no-scoped-token", action="store_true", help="Skip auto-minting a least-privilege msk_ token")
     p_inst.set_defaults(func=_cmd_install_skills)
 
     p_mcp_inst = sub.add_parser("install-mcp", help="Configure Moltskin MCP server for Antigravity, Codex, Claude Code, Cursor & Windsurf")
     p_mcp_inst.add_argument("--targets", default="", help="Comma-separated subset: claude,codex,antigravity,cursor,windsurf")
-    p_mcp_inst.add_argument("--toolset", default="core", choices=("core", "full"), help="Expose lean 'core' (~32 tools) or 'full'")
+    p_mcp_inst.add_argument("--toolset", default="safe", choices=("safe", "core", "full"), help="Expose 'safe' (least-privilege, default), 'core' (~32 tools), or 'full'")
     p_mcp_inst.add_argument("--no-auto-start", action="store_true", help="Do not pass --auto-start to MCP server")
+    p_mcp_inst.add_argument("--no-scoped-token", action="store_true", help="Skip auto-minting a least-privilege msk_ token")
     p_mcp_inst.set_defaults(func=_cmd_install_mcp)
 
     args = parser.parse_args(argv)

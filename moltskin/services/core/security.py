@@ -229,6 +229,188 @@ def revoke_scoped_token(token_id: str) -> bool:
         return cur.rowcount > 0
 
 
+def mint_or_rotate_agent_mcp_token(
+    agent_id: str,
+    *,
+    scopes: list[str],
+    profile_ids: list[str] | None = None,
+    expires_in_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Revoke any previous active MCP token for ``agent_id`` and mint a fresh least-privilege ``msk_`` token."""
+    clean_agent = re.sub(r"[^a-zA-Z0-9_-]+", "", str(agent_id or "").strip().lower()) or "mcp"
+    tok_name = f"MCP · {clean_agent}"
+    now_iso = _utc_iso()
+    with db.session() as conn:
+        ensure_api_tokens_table(conn)
+        conn.execute(
+            "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE name = ? AND revoked_at IS NULL",
+            (now_iso, tok_name),
+        )
+    return create_scoped_token(
+        tok_name,
+        scopes,
+        profile_ids=profile_ids,
+        expires_in_seconds=expires_in_seconds,
+    )
+
+
+_SECRET_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,}?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{32,45}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{15,}\b"),
+    re.compile(r"\b(?:msk|mtr)_[A-Za-z0-9_.-]{20,}\b"),
+    re.compile(r"\bBearer\s+eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+)
+
+
+def redact_sensitive_text(text: str) -> tuple[str, int]:
+    """Redact high-confidence API keys, private keys, and bearer tokens from untrusted page text."""
+    if not text or not isinstance(text, str):
+        return text, 0
+    total = 0
+    out = text
+    for pat in _SECRET_TEXT_PATTERNS:
+        out, n = pat.subn("[REDACTED_SECRET]", out)
+        total += n
+    return out, total
+
+
+def redact_snapshot_payload(snap: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Return a copy of a page snapshot with password inputs masked and secret tokens redacted."""
+    if not isinstance(snap, dict):
+        return snap, 0
+    total = 0
+    out = dict(snap)
+    if isinstance(out.get("text"), str):
+        redacted_text, n = redact_sensitive_text(out["text"])
+        out["text"] = redacted_text
+        total += n
+    if isinstance(out.get("title"), str):
+        redacted_title, n = redact_sensitive_text(out["title"])
+        out["title"] = redacted_title
+        total += n
+    elements = out.get("elements")
+    if isinstance(elements, list):
+        new_els: list[Any] = []
+        for el in elements:
+            if not isinstance(el, dict):
+                new_els.append(el)
+                continue
+            item = dict(el)
+            if str(item.get("type") or "").lower() == "password":
+                if item.get("value") not in (None, "", "***"):
+                    item["value"] = "***"
+                    total += 1
+            elif isinstance(item.get("value"), str) and item["value"]:
+                redacted_val, n = redact_sensitive_text(item["value"])
+                item["value"] = redacted_val
+                total += n
+            if isinstance(item.get("label"), str) and item["label"]:
+                redacted_lbl, n = redact_sensitive_text(item["label"])
+                item["label"] = redacted_lbl
+                total += n
+            new_els.append(item)
+        out["elements"] = new_els
+    if total > 0:
+        out["secrets_redacted"] = total
+    return out, total
+
+
+def is_external_secret_route(method: str, path: str) -> bool:
+    """Identify high-sensitivity plaintext reveal, export, backup, key-rotation, and token-admin routes."""
+    m = (method or "GET").upper()
+    if m == "POST" and path.startswith("/api/v1/vault/") and path.endswith("/reveal"):
+        return True
+    if m == "GET" and path.startswith("/api/v1/profiles/") and path.endswith("/cookies/export"):
+        return True
+    if path in ("/api/v1/backup", "/api/v1/backup/restore"):
+        return True
+    if path in ("/api/v1/security/rotate-key", "/api/v1/security/reset-key"):
+        return True
+    if path.startswith("/api/v1/auth/tokens") and m in ("POST", "DELETE"):
+        return True
+    if path == "/api/v1/settings" and m in ("PUT", "PATCH"):
+        return True
+    return False
+
+
+def blocked_ai_profile_ids() -> frozenset[str]:
+    """Return profile IDs explicitly locked against external AI Agent access."""
+    settings = db.get_settings({
+        "ai_protect_default_browser": False,
+        "ai_blocked_profile_ids": [],
+    })
+    raw_list = settings.get("ai_blocked_profile_ids")
+    blocked: set[str] = set()
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            pid = str(item or "").strip()
+            if pid:
+                blocked.add(pid)
+    if bool(settings.get("ai_protect_default_browser", False)):
+        from . import default_browser
+
+        blocked.add(default_browser.DEFAULT_BROWSER_ID)
+    return frozenset(blocked)
+
+
+def is_external_ai_caller(auth_ctx: AuthContext | None, agent_header: str) -> bool:
+    """Return True when a request comes from an external AI Agent (header or non-master scoped token)."""
+    if (agent_header or "").strip():
+        return True
+    if auth_ctx is not None and not auth_ctx.is_master and "admin" not in auth_ctx.scopes:
+        return True
+    return False
+
+
+def check_external_ai_guard(
+    auth_ctx: AuthContext | None,
+    agent_header: str,
+    method: str,
+    path: str,
+    *,
+    query_params: Mapping[str, Any] | None = None,
+    json_body: Any = None,
+) -> tuple[bool, str, str]:
+    """Enforce high-sensitivity secret route block & per-profile AI protection lock for external AI callers."""
+    if not is_external_ai_caller(auth_ctx, agent_header):
+        return True, "", ""
+
+    if bool(db.get_setting("ai_block_external_secret_routes", True)) and is_external_secret_route(method, path):
+        return (
+            False,
+            "EXTERNAL_AI_SECRET_BLOCKED",
+            "安全策略已阻止外部 AI 读取明文密码、导出明文 Cookie、备份数据或管理令牌，请在 Moltskin 桌面面板操作",
+        )
+
+    blocked = blocked_ai_profile_ids()
+    if blocked:
+        target_pids = extract_profile_ids_from_request_data(
+            path,
+            query_params=query_params,
+            json_body=json_body,
+        )
+        from . import default_browser
+
+        if path in ("/api/v1/default-browser", "/api/v1/default-browser/launch"):
+            if default_browser.DEFAULT_BROWSER_ID not in target_pids:
+                target_pids.append(default_browser.DEFAULT_BROWSER_ID)
+        for pid in target_pids:
+            if pid in blocked:
+                return (
+                    False,
+                    "AI_PROFILE_PROTECTED",
+                    f"窗口 {pid} 已开启「禁止外部 AI 操控」保护锁，已拦截外部 AI 访问",
+                )
+
+    return True, "", ""
+
+
 def resolve_bearer_token(auth_header: str) -> tuple[AuthContext | None, str | None]:
     """Validate Authorization: Bearer <token> against master token or scoped DB tokens."""
     raw_hdr = (auth_header or "").strip()
@@ -337,6 +519,7 @@ def required_scope_for_request(method: str, path: str) -> str:
         or "/pages/evaluate/" in path
         or path.endswith("/page/evaluate")
         or "/page/evaluate/" in path
+        or path.endswith("/pages/capture-network")
         or path.endswith("/pages/cdp")
         or "/pages/cdp/" in path
         or path.endswith("/cdp")

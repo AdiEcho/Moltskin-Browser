@@ -246,9 +246,13 @@ def test_fill_never_retypes_on_timeout_even_when_submit_is_false() -> None:
 
 
 def test_one_click_agent_skills_api_installs_mcp_by_default_and_path_helper(
+    data_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from moltskin.services.core import db
+
+    db.init_db()
     calls: list[tuple[str, Any]] = []
 
     monkeypatch.setattr(
@@ -259,13 +263,18 @@ def test_one_click_agent_skills_api_installs_mcp_by_default_and_path_helper(
     monkeypatch.setattr(
         browser_cli,
         "install_mcp_configs",
-        lambda targets=None, toolset="core": (calls.append(("mcp", (targets, toolset))), {"configured": {"antigravity": "ok"}})[1],
+        lambda targets=None, toolset="safe", tokens_by_agent=None: (
+            calls.append(("mcp", (targets, toolset, sorted((tokens_by_agent or {}).keys())))),
+            {"configured": {"antigravity": "ok"}},
+        )[1],
     )
     monkeypatch.setattr(browser_cli, "detect_agent_skills", lambda: {"agents": []})
 
     res_default = agent_skills_router.install_agent_skills({})
     assert "mcp_result" in res_default["data"]
-    assert calls == [("skills", None), ("mcp", (None, "core"))]
+    assert len(calls) == 2
+    assert calls[0] == ("skills", None)
+    assert calls[1][0] == "mcp" and calls[1][1][0] is None and calls[1][1][1] == "safe"
 
     calls.clear()
     res_no_mcp = agent_skills_router.install_agent_skills({"install_mcp": False})

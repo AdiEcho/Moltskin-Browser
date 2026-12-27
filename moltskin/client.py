@@ -49,6 +49,13 @@ def _candidate_data_dirs() -> list[Path]:
 
 
 def _probe_live_service(probe_client: httpx.Client, base_url: str, token: str) -> bool:
+    if token.startswith("msk_"):
+        probe_client.cookies.clear()
+        res = probe_client.get(
+            f"{base_url}/api/v1/engine",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        return res.status_code == 200
     challenge = secrets.token_hex(16)
     # Candidates can point to different installations on the same host.
     probe_client.cookies.clear()

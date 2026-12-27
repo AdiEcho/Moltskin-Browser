@@ -560,6 +560,10 @@ def get_settings():
     data.setdefault("quit_on_last_window_close", True)
     data.setdefault("direct_ip_probe_enabled", True)
     data.setdefault("proxy_external_intel_enabled", False)
+    data.setdefault("ai_block_external_secret_routes", True)
+    data.setdefault("ai_redact_page_secrets", True)
+    data.setdefault("ai_protect_default_browser", False)
+    data.setdefault("ai_blocked_profile_ids", [])
     data.setdefault("proxy_relay_mode", "auto")
     data["system_proxy_url"] = proxy_settings.redact_proxy_url(proxy_checker._system_proxy_url())
     data.setdefault("widevine_cdm_mode", "off")
@@ -678,9 +682,19 @@ def put_settings(payload: dict[str, Any]):
                 "quit_on_last_window_close",
                 "direct_ip_probe_enabled",
                 "proxy_external_intel_enabled",
+                "ai_block_external_secret_routes",
+                "ai_redact_page_secrets",
+                "ai_protect_default_browser",
                 "auto_open_default_browser",
             ):
                 value = bool(value)
+            elif key == "ai_blocked_profile_ids":
+                if not isinstance(value, list):
+                    raise HTTPException(
+                        422,
+                        detail={"code": "INVALID_AI_BLOCKED_PROFILES", "message": "ai_blocked_profile_ids 必须是窗口 ID 数组"},
+                    )
+                value = sorted({str(pid).strip() for pid in value if str(pid or "").strip()})
             elif key == "ui_mode":
                 value = "dark" if str(value or "").strip().lower() == "dark" else "light"
             db.set_setting(key, value)

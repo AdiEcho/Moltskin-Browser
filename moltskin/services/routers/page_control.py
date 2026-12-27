@@ -157,22 +157,29 @@ async def navigate_profile_page(profile_id: str, request: Request, payload: dict
 
 
 @router.post("/api/v1/profiles/{profile_id}/pages/snapshot")
-async def snapshot_profile_page(profile_id: str, payload: dict[str, Any] | None = None):
+async def snapshot_profile_page(profile_id: str, request: Request, payload: dict[str, Any] | None = None):
+    from ..core import db, security
+
     directory = await _running_chromium_dir_async(profile_id)
     body = payload or {}
     try:
-        return {
-            "data": await cdp_async.dispatch(
-                "snapshot",
-                directory,
-                target_id=str(body.get("target_id") or ""),
-                max_elements=int(body.get("max_elements") or 120),
-                include_text=bool(body.get("include_text", True)),
-                text_offset=body.get("text_offset", 0),
-                requested_fields=body.get("requested_fields"),
-                scope=str(body.get("scope") or "all"),
-            )
-        }
+        snap = await cdp_async.dispatch(
+            "snapshot",
+            directory,
+            target_id=str(body.get("target_id") or ""),
+            max_elements=int(body.get("max_elements") or 120),
+            include_text=bool(body.get("include_text", True)),
+            text_offset=body.get("text_offset", 0),
+            requested_fields=body.get("requested_fields"),
+            scope=str(body.get("scope") or "all"),
+        )
+        auth_ctx = getattr(request.state, "auth", None)
+        agent_hdr = request.headers.get("x-moltskin-agent", "").strip()
+        if security.is_external_ai_caller(auth_ctx, agent_hdr) and bool(
+            db.get_setting("ai_redact_page_secrets", True)
+        ):
+            snap, _ = security.redact_snapshot_payload(snap)
+        return {"data": snap}
     except cdp.CDPError as exc:
         _raise_cdp_error(exc)
 

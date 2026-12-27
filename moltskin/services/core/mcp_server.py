@@ -134,6 +134,17 @@ def _candidate_data_dirs() -> list[Path]:
 
 
 def _probe_live_service(base_url: str, token: str) -> bool:
+    if token.startswith("msk_"):
+        try:
+            res = httpx.get(
+                f"{base_url}/api/v1/engine",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=0.6,
+                trust_env=not _is_loopback_http(base_url),
+            )
+            return res.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
     challenge = secrets.token_hex(12)
     try:
         res = httpx.get(
@@ -292,6 +303,8 @@ def _error_recovery_hint(code: str) -> str:
         "UNEXPECTED_DIALOG": "Pass dialog='accept'|'dismiss' to click_page or call handle_dialog().",
         "SCOPE_DENIED": "Use a token with the required scope (e.g. browser-control / evaluate / cookies).",
         "PROFILE_ACL_DENIED": "This token is restricted to specific profile_ids.",
+        "AI_PROFILE_PROTECTED": "This profile is locked against external AI access in Moltskin Settings → AI Security.",
+        "EXTERNAL_AI_SECRET_BLOCKED": "External AI agents cannot read plaintext secrets, cookies, backups, or encryption keys.",
         "PLUGIN_DISABLED": "Enable the corresponding workbench plugin in Moltskin Extensions Center.",
     }
     return hints.get(code, "")
@@ -453,7 +466,7 @@ def _format_compact_snapshot(profile_id: str, snap: dict[str, Any]) -> dict[str,
                 flags.append(f"origin={el['frame_origin']}")
             val = el.get("value")
             if val is not None and str(val) != "":
-                val_s = str(val).replace("\n", " ")
+                val_s = "***" if etype.lower() == "password" else str(val).replace("\n", " ")
                 if len(val_s) > 60:
                     val_s = val_s[:57] + "..."
                 flags.append(f"val={val_s!r}")
@@ -487,6 +500,8 @@ def _format_compact_snapshot(profile_id: str, snap: dict[str, Any]) -> dict[str,
         out["field_matches"] = snap["field_matches"]
     if snap.get("scope"):
         out["scope"] = snap["scope"]
+    if snap.get("secrets_redacted"):
+        out["secrets_redacted"] = int(snap["secrets_redacted"])
     return out
 
 
@@ -2302,7 +2317,7 @@ def register_plugin_mcp_tools(
     return added
 
 
-_MCP_CORE_TOOLSET = frozenset({
+_MCP_SAFE_TOOLSET = frozenset({
     "get_default_browser",
     "list_profiles",
     "get_profile",
@@ -2310,7 +2325,6 @@ _MCP_CORE_TOOLSET = frozenset({
     "launch_profile",
     "stop_profile",
     "profile_status",
-    "get_cdp_endpoint",
     "list_pages",
     "new_page",
     "open_or_reuse_tab",
@@ -2330,24 +2344,33 @@ _MCP_CORE_TOOLSET = frozenset({
     "press_key",
     "upload_file_to_page",
     "download_click",
-    "capture_network_json",
-    "evaluate_page",
     "screenshot_page",
     "autofill_profile_login",
     "paste_as_human",
 })
 
+_MCP_CORE_TOOLSET = frozenset({
+    *_MCP_SAFE_TOOLSET,
+    "get_cdp_endpoint",
+    "capture_network_json",
+    "evaluate_page",
+})
+
 
 def apply_toolset_filter(server: Any, toolset: str = "full") -> None:
-    """Optionally trim exposed MCP tools to the lean `core` browser-automation set (~3K schema tokens)."""
+    """Trim exposed MCP tools to `safe` (least-privilege, no JS/CDP/network/cookies) or `core` (~32 tools)."""
     mode = (toolset or "full").strip().lower()
-    if mode != "core":
+    if mode == "safe":
+        allowed = _MCP_SAFE_TOOLSET
+    elif mode == "core":
+        allowed = _MCP_CORE_TOOLSET
+    else:
         return
     tm = getattr(server, "_tool_manager", None)
     tools_dict = getattr(tm, "_tools", None)
     if isinstance(tools_dict, dict):
         for name in list(tools_dict.keys()):
-            if name not in _MCP_CORE_TOOLSET:
+            if name not in allowed:
                 tools_dict.pop(name, None)
 
 
@@ -2367,8 +2390,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--toolset",
         default=os.environ.get("MOLTSKIN_MCP_TOOLSET", "full"),
-        choices=("full", "core"),
-        help="Tool surface: 'core' (~32 essential browser tools, lowest token cost) or 'full' (all tools + plugins)",
+        choices=("safe", "core", "full"),
+        help="Tool surface: 'safe' (least-privilege browser control), 'core' (+JS/CDP/network), or 'full' (all tools + plugins)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host for streamable-http/sse transport")
     parser.add_argument("--port", type=int, default=8766, help="Bind port for streamable-http/sse transport")
@@ -2383,7 +2406,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.toolset == "full":
         register_plugin_mcp_tools()
     else:
-        apply_toolset_filter(mcp, "core")
+        apply_toolset_filter(mcp, args.toolset)
     if args.transport in ("streamable-http", "sse"):
         mcp.settings.host = args.host
         mcp.settings.port = int(args.port)

@@ -96,9 +96,12 @@ from .schemas import (
 )
 from .security import (
     authorize_api_request,
+    blocked_ai_profile_ids,
+    check_external_ai_guard,
     get_token,
     is_allowed_host,
     is_allowed_origin,
+    is_external_ai_caller,
     resolve_bearer_token,
     verify_token_constant_time,
     workbench_signature,
@@ -283,7 +286,8 @@ async def auth_middleware(request: Request, call_next):
             headers={"Cross-Origin-Resource-Policy": "same-origin"},
         )
 
-    # 3. Constant-time Bearer token & scoped ACL gate for /api/v1/*
+    # 3. Constant-time Bearer token, scoped ACL & external AI guard gate for /api/v1/*
+    agent_hdr = request.headers.get("x-moltskin-agent", "").strip()
     if path.startswith("/api/v1") and path != "/api/v1/health":
         if not has_valid_auth:
             err_code = auth_err or "UNAUTHORIZED"
@@ -298,12 +302,14 @@ async def auth_middleware(request: Request, call_next):
         if auth_ctx is not None:
             request.state.auth = auth_ctx
             json_body = None
-            if (
-                auth_ctx.profile_ids
-                and not auth_ctx.is_master
-                and "admin" not in auth_ctx.scopes
-                and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE")
-            ):
+            needs_body_profile_check = (
+                request.method.upper() in ("POST", "PUT", "PATCH", "DELETE")
+                and (
+                    (auth_ctx.profile_ids and not auth_ctx.is_master and "admin" not in auth_ctx.scopes)
+                    or (is_external_ai_caller(auth_ctx, agent_hdr) and bool(blocked_ai_profile_ids()))
+                )
+            )
+            if needs_body_profile_check:
                 ctype = (request.headers.get("content-type") or "").lower()
                 if "json" in ctype or not ctype:
                     raw_body = await request.body()
@@ -312,11 +318,12 @@ async def auth_middleware(request: Request, call_next):
                             json_body = json.loads(raw_body)
                         except (UnicodeDecodeError, ValueError):
                             json_body = None
+            q_params = dict(request.query_params) if request.query_params else None
             allowed, deny_code, deny_msg, req_scope = authorize_api_request(
                 auth_ctx,
                 request.method,
                 path,
-                query_params=dict(request.query_params) if request.query_params else None,
+                query_params=q_params,
                 json_body=json_body,
             )
             if not allowed:
@@ -330,9 +337,21 @@ async def auth_middleware(request: Request, call_next):
                         }
                     },
                 )
+            ai_ok, ai_code, ai_msg = check_external_ai_guard(
+                auth_ctx,
+                agent_hdr,
+                request.method,
+                path,
+                query_params=q_params,
+                json_body=json_body,
+            )
+            if not ai_ok:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": ai_code, "message": ai_msg}},
+                )
 
     # 4. Track external AI Agent ownership on /api/v1/profiles/{id}/...
-    agent_hdr = request.headers.get("x-moltskin-agent", "").strip()
     if agent_hdr and path.startswith("/api/v1/profiles/"):
         parts = [p for p in path.split("/") if p]
         # parts: ['api', 'v1', 'profiles', '<profile_id>', ...]
