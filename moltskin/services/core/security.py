@@ -71,21 +71,24 @@ _GENERIC_ID_ACL_PREFIXES = (
 )
 _GLOBAL_ROUTES_DENIED_FOR_PROFILE_ACL = frozenset({
     ("POST", "/api/v1/profiles"),
+    ("DELETE", "/api/v1/trash/profiles"),
     ("POST", "/api/v1/agent/chat"),
     ("POST", "/api/v1/agent/confirm"),
+    ("POST", "/api/v1/compat/adspower/api/v1/user/create"),
+    ("POST", "/api/v1/compat/adspower/api/v1/group/create"),
+    ("POST", "/api/v1/compat/adspower/api/v1/group/update"),
 })
-# Global resource prefixes where a profile-scoped token MUST NEVER execute mutations
-# without explicitly referencing whitelisted profile IDs (Issue #147).
-# (Record-ID plugin routes such as /api/v1/ext/*, /api/v1/social-ops/*, /api/v1/scraper-ops/*,
-# /api/v1/ecommerce-ops/*, /api/v1/ai-web/* and /api/v1/profiles/daily-check/* resolve record
-# ownership in SQLite and enforce `enforce_plugin_profile_acl` / `require_bound_profile_acl`.)
-_GLOBAL_MUTATION_PREFIXES_DENIED_FOR_PROFILE_ACL = (
+# Global resource prefixes where a profile-scoped token MUST ALWAYS be denied on any mutation,
+# REGARDLESS of whether the caller smuggles a whitelisted `profile_id` in query/body (Issue #153).
+# Path-bound profile sub-routes below these prefixes are explicitly excluded in `_is_path_bound_profile_route`.
+_UNCONDITIONAL_GLOBAL_MUTATION_PREFIXES = (
     "/api/v1/proxies",
     "/api/v1/groups",
     "/api/v1/schedules",
     "/api/v1/memory-pool",
     "/api/v1/agent",
     "/api/v1/extensions",
+    "/api/v1/plugins",
     "/api/v1/tags",
     "/api/v1/bookmarks",
     "/api/v1/webhooks",
@@ -98,12 +101,34 @@ _GLOBAL_MUTATION_PREFIXES_DENIED_FOR_PROFILE_ACL = (
     "/api/v1/auth",
     "/api/v1/security",
     "/api/v1/agent-skills",
+    "/api/v1/usage",
+    "/api/v1/import",
+    "/api/v1/import-local-dir",
+    "/api/v1/export",
+    "/api/v1/sms-inbox",
+    "/api/v1/vault/import-from-profiles",
+    "/api/v1/vault/import-csv",
+)
+# Path-bound single-profile routes nested beneath an otherwise-global prefix.
+_PATH_BOUND_PROFILE_SUBPREFIXES = (
+    "/api/v1/agent/memories/",
+    "/api/v1/agent/preview/",
+    "/api/v1/sync/profiles/",
+)
+# Multi-profile batch mutation routes: MUST bind target profile IDs strictly from the JSON body
+# (never fooled by query-string smuggling like `?profile_id=pf_allowed`) and reject `all_profiles`.
+_BATCH_BODY_PROFILE_ACL_ROUTES = frozenset({
     "/api/v1/profiles/clear-cache",
     "/api/v1/profiles/reorder",
     "/api/v1/profiles/batch",
     "/api/v1/profiles/batch-async",
     "/api/v1/profiles/batch-proxy",
-)
+    "/api/v1/profiles/daily-check/batch",
+    "/api/v1/trash/profiles/purge",
+    "/api/v1/trash/profiles/restore",
+    "/api/v1/windows/arrange",
+    "/api/v1/warmup/batch",
+})
 
 
 @dataclass(frozen=True)
@@ -921,24 +946,54 @@ def authorize_api_request(
                 f"当前受限环境白名单 token 不允许执行全局操作 {m_upper} {path}",
                 "profile-acl",
             )
+        # 1. Unconditionally deny global-resource mutations regardless of smuggled query/body profile_id (Issue #153)
+        is_path_bound_sub = any(path.startswith(sp) for sp in _PATH_BOUND_PROFILE_SUBPREFIXES)
+        if (
+            m_upper not in ("GET", "HEAD")
+            and not is_path_bound_sub
+            and any(_path_matches_prefix(path, p) for p in _UNCONDITIONAL_GLOBAL_MUTATION_PREFIXES)
+        ):
+            return (
+                False,
+                "PROFILE_ACL_DENIED",
+                f"当前受限环境白名单 token 不允许修改或删除全局资源 {m_upper} {path}",
+                "profile-acl",
+            )
+        # 2. Multi-profile batch mutations: reject `all_profiles` and require non-empty targets strictly in JSON body
+        if m_upper not in ("GET", "HEAD") and path in _BATCH_BODY_PROFILE_ACL_ROUTES:
+            if isinstance(json_body, Mapping) and bool(json_body.get("all_profiles")):
+                return (
+                    False,
+                    "PROFILE_ACL_DENIED",
+                    f"当前受限环境白名单 token 不允许执行全局批量操作 {m_upper} {path}",
+                    "profile-acl",
+                )
+            body_pids = extract_profile_ids_from_request_data(
+                path,
+                query_params=None,
+                json_body=json_body,
+            )
+            if not body_pids:
+                return (
+                    False,
+                    "PROFILE_ACL_DENIED",
+                    f"当前受限环境白名单 token 必须在请求体中显式指定白名单内的目标环境 {m_upper} {path}",
+                    "profile-acl",
+                )
+            ok_body_acl, body_acl_code, body_acl_msg = check_profile_acl(auth_ctx, body_pids)
+            if not ok_body_acl:
+                return False, body_acl_code, body_acl_msg, "profile-acl"
+
         target_pids = extract_profile_ids_from_request_data(
             path,
             query_params=query_params,
             json_body=json_body,
         )
-        # Fail-closed for mutating global resource routes without any whitelisted target profile ID
-        # (e.g., deleting proxies/groups, mutating schedules/settings/memory-pool, global clear-cache).
-        if (
-            m_upper not in ("GET", "HEAD")
-            and not target_pids
-            and any(_path_matches_prefix(path, p) for p in _GLOBAL_MUTATION_PREFIXES_DENIED_FOR_PROFILE_ACL)
-        ):
-            return (
-                False,
-                "PROFILE_ACL_DENIED",
-                f"当前受限环境白名单 token 不允许执行未绑定白名单环境的全局写操作 {m_upper} {path}",
-                "profile-acl",
-            )
+        if _path_matches_prefix(path, "/api/v1/default-browser"):
+            from . import default_browser
+
+            if default_browser.DEFAULT_BROWSER_ID not in target_pids:
+                target_pids.append(default_browser.DEFAULT_BROWSER_ID)
         ok_acl, acl_code, acl_msg = check_profile_acl(auth_ctx, target_pids)
         if not ok_acl:
             return False, acl_code, acl_msg, "profile-acl"

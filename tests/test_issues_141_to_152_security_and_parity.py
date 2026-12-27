@@ -202,10 +202,31 @@ def test_issue147_profile_scoped_token_cannot_mutate_or_delete_global_resources(
         ("DELETE", f"/api/v1/groups/{grp_id}", {}),
         ("PATCH", f"/api/v1/groups/{grp_id}", {"json": {"name": "Hijacked"}}),
         ("POST", "/api/v1/profiles/clear-cache", {"json": {"all_profiles": True}}),
+        # Issue #153: smuggling a whitelisted `pf_allow1` in query/body MUST NOT bypass global mutation denial
+        ("DELETE", f"/api/v1/proxies/{px_id}?profile_id=pf_allow1", {}),
+        ("POST", "/api/v1/proxies?profile_id=pf_allow1", {"json": {"name": "P3", "protocol": "http", "host": "198.51.100.9", "port": 8080, "profile_id": "pf_allow1"}}),
+        ("DELETE", f"/api/v1/groups/{grp_id}?profile_id=pf_allow1", {}),
+        ("PATCH", f"/api/v1/groups/{grp_id}?profile_id=pf_allow1", {"json": {"name": "Hijacked2", "profile_id": "pf_allow1"}}),
+        ("POST", "/api/v1/schedules?profile_id=pf_allow1", {"json": {"name": "Sneaky", "profile_id": "pf_allow1"}}),
+        ("POST", "/api/v1/memory-pool/reclaim?profile_id=pf_allow1", {"json": {"profile_id": "pf_allow1"}}),
+        ("POST", "/api/v1/profiles/clear-cache?profile_id=pf_allow1", {"json": {"all_profiles": True}}),
+        ("POST", "/api/v1/profiles/clear-cache", {"json": {"all_profiles": True, "profile_ids": ["pf_allow1"]}}),
+        ("POST", "/api/v1/profiles/batch?profile_id=pf_allow1", {"json": {"action": "stop", "ids": []}}),
+        ("POST", "/api/v1/default-browser/launch?profile_id=pf_allow1", {"json": {"profile_id": "pf_allow1"}}),
     ):
         r = api.request(method, path, headers=acl_hdr, **kwargs)
         assert r.status_code == 403, f"Expected 403 on {method} {path}, got {r.status_code}: {r.text}"
         assert r.json()["error"]["code"] == "PROFILE_ACL_DENIED"
+
+    # Global trash purge is additionally denied at the scope layer (admin-only)
+    r_trash = api.delete("/api/v1/trash/profiles?profile_id=pf_allow1", headers=acl_hdr)
+    assert r_trash.status_code == 403
+    assert r_trash.json()["error"]["code"] in ("SCOPE_DENIED", "PROFILE_ACL_DENIED")
+
+    # Path-bound per-profile memory route for whitelisted profile remains allowed (while other profile is denied)
+    assert api.get("/api/v1/agent/memories/pf_allow1", headers=acl_hdr).status_code == 200
+    assert api.put("/api/v1/agent/memories/pf_allow1", headers=acl_hdr, json={"persona": "ok"}).status_code == 200
+    assert api.put("/api/v1/agent/memories/pf_other", headers=acl_hdr, json={"persona": "no"}).status_code == 403
 
 
 def test_issue148_updater_start_install_serializes_concurrent_calls(data_dir, monkeypatch):
