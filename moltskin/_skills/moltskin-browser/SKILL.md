@@ -128,10 +128,10 @@ EOF
 ## MCP Integration (One-Click for Antigravity, Codex, Claude Code, Cursor & Windsurf)
 
 ```bash
-# Install Skills + lean MCP server config (`--toolset core --auto-start`) for your coding agents
+# Install Skills + least-privilege MCP config (`--toolset safe --auto-start` + scoped `msk_` token)
 moltskin-browser install-skills --with-mcp
-# Or run MCP server directly (stdio / streamable-http / sse)
-moltskin mcp --toolset core --auto-start
+# Or run MCP server directly (`safe` least-privilege / `core` dev / `full`)
+moltskin mcp --toolset safe --auto-start
 ```
 
 ## Social Ops, Autofill/2FA, Warm-up & Multi-Window Sync
