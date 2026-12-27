@@ -140,10 +140,12 @@ command = "/path/to/Moltskin-Browser/.venv/bin/moltskin-mcp"
 
 Issues, feature suggestions, and Pull Requests are very welcome at [GitHub Issues](https://github.com/yushui2022/Moltskin-Browser/issues). Moltskin will remain **permanently open-source with zero paid add-ons**, built and maintained together with the community.
 
-Join the **Moltskin Browser WeChat Group** for technical discussion and feedback (if the QR code expires, open an Issue for a refreshed invite):
+Join the **Moltskin Browser WeChat Groups** for technical discussion and feedback (if Group 1 reaches the 200-member QR scan cap, scan Group 2; if a QR code expires, open an Issue for a refreshed invite):
 
 <p align="center">
-  <img src="docs/wechat-group-qr.png" width="220" alt="Moltskin Browser WeChat Group QR Code">
+  <img src="docs/wechat-group-qr.png" width="210" alt="Moltskin Browser WeChat Dev Group 1 QR Code">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/wechat-group-2-qr.png" width="210" alt="Moltskin Browser WeChat Community Group 2 QR Code">
 </p>
 
 > **Group Rules**: Open-source technical discussion only (Chromium patches, fingerprint isolation, Agent/MCP workflows, and bug reports). Selling accounts, advertising proxies/VPNs, peddling paid repacks, or unlawful usage is strictly prohibited.

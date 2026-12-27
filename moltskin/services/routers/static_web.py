@@ -358,6 +358,17 @@ def wechat_group_qr_png():
     return FileResponse(chosen, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
+@router.get("/assets/wechat-group-2-qr.png")
+def wechat_group_2_qr_png():
+    web_copy = config.WEB_DIR / "assets" / "wechat-group-2-qr.png"
+    docs_copy = config.WEB_DIR.parent / "docs" / "wechat-group-2-qr.png"
+    candidates = [p for p in (docs_copy, web_copy) if p.is_file()]
+    if not candidates:
+        raise HTTPException(404)
+    chosen = max(candidates, key=lambda p: p.stat().st_mtime_ns)
+    return FileResponse(chosen, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
 _SAFE_FONT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _FONT_MIME_TYPES: dict[str, str] = {
     ".woff2": "font/woff2",
