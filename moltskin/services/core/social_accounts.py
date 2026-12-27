@@ -907,6 +907,8 @@ def auto_autofill_open_tabs(
     platform_credentials: dict[str, tuple[str, str, str]] | None = None,
     site_credentials: list[dict[str, Any]] | None = None,
     seen_keys: set[str] | None = None,
+    scanned_urls: dict[str, tuple[str, float]] | None = None,
+    rescan_interval_sec: float = 25.0,
 ) -> list[str]:
     """Non-intrusively auto-fill empty login fields across open browser tabs (strict origin/platform routing)."""
     lock = _profile_autofill_lock(profile_dir)
@@ -921,6 +923,8 @@ def auto_autofill_open_tabs(
             platform_credentials=platform_credentials,
             site_credentials=site_credentials,
             seen_keys=seen_keys,
+            scanned_urls=scanned_urls,
+            rescan_interval_sec=rescan_interval_sec,
         )
     finally:
         lock.release()
@@ -935,16 +939,26 @@ def _auto_autofill_open_tabs_locked(
     platform_credentials: dict[str, tuple[str, str, str]] | None = None,
     site_credentials: list[dict[str, Any]] | None = None,
     seen_keys: set[str] | None = None,
+    scanned_urls: dict[str, tuple[str, float]] | None = None,
+    rescan_interval_sec: float = 25.0,
 ) -> list[str]:
     plat_map = platform_credentials or {}
     site_list = site_credentials or []
-    if not (username or password or totp_secret or plat_map or site_list):
+    has_direct_fallback = bool(username or password or totp_secret)
+    if not (has_direct_fallback or plat_map or site_list):
         return []
     seen = seen_keys if seen_keys is not None else set()
     filled_any: list[str] = []
+    now_mono = time.monotonic()
 
     with cdp.CDPBrowserSession(profile_dir, timeout=3.0) as session:
         targets = session.page_targets()
+        live_tids = {str(t.get("target_id") or "") for t in targets if t.get("target_id")}
+        if scanned_urls is not None:
+            for stale_tid in list(scanned_urls.keys()):
+                if stale_tid not in live_tids:
+                    scanned_urls.pop(stale_tid, None)
+
         candidates: list[tuple[str, dict[str, Any]]] = []
         for t in targets:
             url = str(t.get("url") or "")
@@ -953,6 +967,20 @@ def _auto_autofill_open_tabs_locked(
             tid = str(t.get("target_id") or "")
             if not tid:
                 continue
+            # Pre-filter by URL BEFORE attaching CDP / evaluating isolated JS so unrelated tabs
+            # (or tabs whose host has no saved credentials) incur zero renderer wakeups.
+            if not has_direct_fallback:
+                try:
+                    pre_match = _site_or_platform_match(url, site_list, plat_map)
+                except CredentialScopeError:
+                    pre_match = None
+                if not pre_match:
+                    continue
+            clean_url = url.split("#", 1)[0][:200]
+            if scanned_urls is not None:
+                prev = scanned_urls.get(tid)
+                if prev is not None and prev[0] == clean_url and (now_mono - prev[1]) < rescan_interval_sec:
+                    continue
             try:
                 sid, _ = session.attach_page(tid)
                 detected = session.eval_isolated(sid, _DETECT_AUTH_FIELDS_JS) or {}
@@ -962,8 +990,16 @@ def _auto_autofill_open_tabs_locked(
                 continue
             has_pw_or_otp = bool(detected.get("password_selector") or detected.get("otp_selector"))
             if not has_pw_or_otp and not _LOGIN_URL_HINT_RE.search(str(detected.get("url") or url)):
+                if scanned_urls is not None:
+                    scanned_urls[tid] = (clean_url, now_mono)
                 continue
             candidates.append((tid, detected))
+            if scanned_urls is not None and not (
+                (detected.get("username_selector") and detected.get("username_empty"))
+                or (detected.get("password_selector") and detected.get("password_empty"))
+                or (detected.get("otp_selector") and detected.get("otp_empty"))
+            ):
+                scanned_urls[tid] = (clean_url, now_mono)
 
     for tid, detected in candidates:
         cur_url = str(detected.get("url") or "")

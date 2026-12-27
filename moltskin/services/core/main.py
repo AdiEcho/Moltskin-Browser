@@ -126,11 +126,13 @@ def macos_window_close_loop(stop_event: Event) -> None:
     """Auto-quit macOS profile Chromium processes once their last window is closed."""
     if sys.platform != "darwin":
         return
-    while not stop_event.wait(1.2):
+    interval = 3.0
+    while not stop_event.wait(interval):
         try:
             launcher.check_closed_macos_windows()
+            interval = launcher.macos_window_watch_interval()
         except Exception:  # noqa: BLE001 - 后台巡检不能影响服务
-            pass
+            interval = 3.0
 
 
 def proxy_health_loop(stop_event: Event) -> None:

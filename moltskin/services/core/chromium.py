@@ -288,9 +288,12 @@ def prepare_launch(profile_dir: Path, local_fonts: str, headless: bool, *,
     else:
         args.append("--disable-features=Translate,TranslateUI")
     if not headless:
-        # Keep ui::Compositor and renderer frame production active at 60fps even when the external
-        # browser window is 100% behind Moltskin on macOS/Windows (prevents occluded capture hangs).
-        args.extend(["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
+        # Let Chromium natively throttle occluded/background windows so opening 5–20+
+        # profiles does not keep every background renderer pinned at 60fps / foreground QoS.
+        # Live Viewport capture (`Emulation.setFocusEmulationEnabled` + `Page.startScreencast`)
+        # elevates Chromium's per-tab CapturerCount on demand only for actively viewed windows.
+        if os.environ.get("MOLTSKIN_KEEP_BACKGROUND_ACTIVE", "").strip() in ("1", "true", "yes"):
+            args.extend(["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
         if (
             _host_platform_family() == "macos"
             and quit_on_last_window_close

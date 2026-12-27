@@ -140,6 +140,10 @@ class _ServerWebSocketConn:
 class LiveViewportRelay:
     """Persistent loopback CDP screencast & input session for a single profile."""
 
+    _IDLE_PAUSE_SEC = 6.0
+    _IDLE_CLOSE_SEC = 45.0
+    _META_SYNC_SEC = 3.0
+
     def __init__(
         self,
         profile_id: str,
@@ -153,13 +157,25 @@ class LiveViewportRelay:
         stage_height: int = 0,
         dpr: float = 1.0,
         passive: bool = False,
+        on_idle_close: Any = None,
     ) -> None:
         self.profile_id = profile_id
         self.profile_dir = Path(profile_dir)
+        self._passive = bool(passive)
+        self._on_idle_close = on_idle_close
         self.dpr = max(1.0, min(2.0, float(dpr or 1.0)))
-        self.max_width = max(320, min(2880, int(max_width)))
-        self.max_height = max(240, min(1800, int(max_height)))
-        self.quality = max(35, min(92, int(quality)))
+        if self._passive:
+            # Passive sidebar/monitor previews only occupy ~320-480px; capping decode/encode
+            # resolution and FPS cuts Chromium JPEG + GPU readback CPU by >75% per window.
+            self.max_width = max(320, min(960, int(max_width)))
+            self.max_height = max(240, min(640, int(max_height)))
+            self.quality = max(35, min(64, int(quality)))
+            self._every_nth_frame = 3
+        else:
+            self.max_width = max(320, min(2880, int(max_width)))
+            self.max_height = max(240, min(1800, int(max_height)))
+            self.quality = max(35, min(92, int(quality)))
+            self._every_nth_frame = 2
 
         port, ws_path = cdp.read_devtools_endpoint(self.profile_dir, timeout=5.0)
         self._ws = cdp._LoopbackWebSocket(port, ws_path, timeout=1.5)
@@ -167,6 +183,7 @@ class LiveViewportRelay:
         self._op_lock = threading.RLock()
         self._frame_cond = threading.Condition()
         self._reply_cond = threading.Condition()
+        self._wake_event = threading.Event()
 
         self._next_id = 0
         self._pending_replies: dict[int, dict[str, Any]] = {}
@@ -192,6 +209,8 @@ class LiveViewportRelay:
         self._needs_screencast_refresh_at = 0.0
         self._closing_targets: set[str] = set()
         self._host_minimized = not passive
+        self._screencast_running = False
+        self._no_client_since: float | None = time.monotonic()
 
         self._clients_lock = threading.Lock()
         self._ws_clients: set[_ServerWebSocketConn] = set()
@@ -242,10 +261,66 @@ class LiveViewportRelay:
     def touch(self) -> None:
         self._last_activity = time.monotonic()
 
+    def _signal_housekeep(self) -> None:
+        ev = getattr(self, "_wake_event", None)
+        if ev is not None:
+            ev.set()
+
+    def _screencast_params(self) -> dict[str, Any]:
+        return {
+            "format": "jpeg",
+            "quality": int(getattr(self, "quality", 78)),
+            "maxWidth": int(getattr(self, "max_width", 1600)),
+            "maxHeight": int(getattr(self, "max_height", 1080)),
+            "everyNthFrame": int(getattr(self, "_every_nth_frame", 2)),
+            "sendLastFrame": True,
+        }
+
+    def _pause_screencast_locked(self) -> None:
+        sid = getattr(self, "_cdp_session_id", "")
+        if not sid or self._closed or not getattr(self, "_screencast_running", False):
+            return
+        self._screencast_running = False
+        try:
+            self._call("Page.stopScreencast", session_id=sid, timeout=1.0)
+        except Exception:
+            pass
+        try:
+            self._call("Emulation.setFocusEmulationEnabled", {"enabled": False}, session_id=sid, timeout=1.0)
+        except Exception:
+            pass
+
+    def _resume_screencast_locked(self) -> None:
+        sid = getattr(self, "_cdp_session_id", "")
+        if not sid or self._closed or getattr(self, "_screencast_running", False):
+            return
+        try:
+            self._call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid, timeout=1.5)
+        except Exception:
+            pass
+        try:
+            self._call("Page.startScreencast", self._screencast_params(), session_id=sid, timeout=2.0)
+            self._screencast_running = True
+            shot = self._call(
+                "Page.captureScreenshot",
+                {"format": "jpeg", "quality": self.quality},
+                session_id=sid,
+                timeout=2.0,
+            )
+            b64 = shot.get("data") or ""
+            if b64:
+                self._store_and_emit_frame(b64, self._viewport_w, self._viewport_h)
+        except Exception:
+            pass
+
     def add_ws_client(self, client: _ServerWebSocketConn) -> None:
         with self._clients_lock:
             self._ws_clients.add(client)
+        self._no_client_since = None
         self.touch()
+        if hasattr(self, "_op_lock") and getattr(self, "_cdp_session_id", "") and not getattr(self, "_screencast_running", True):
+            self._needs_screencast_refresh_at = time.monotonic()
+            self._signal_housekeep()
         try:
             client.send_json({"type": "meta", **self.snapshot_state()})
             with self._frame_cond:
@@ -276,6 +351,10 @@ class LiveViewportRelay:
     def remove_ws_client(self, client: _ServerWebSocketConn) -> None:
         with self._clients_lock:
             self._ws_clients.discard(client)
+            empty = not self._ws_clients
+        if empty:
+            self._no_client_since = time.monotonic()
+            self._signal_housekeep()
         client.close()
 
     def _broadcast_meta(self) -> None:
@@ -295,8 +374,9 @@ class LiveViewportRelay:
     def broadcast_cursor(self, x: float, y: float, vw: float, vh: float, pressed: bool) -> None:
         if self._closed:
             return
-        if pressed:
+        if pressed and self.has_ws_clients:
             self._needs_screencast_refresh_at = time.monotonic() + 0.18
+            self._signal_housekeep()
         msg = {
             "type": "cursor",
             "x": round(x, 1),
@@ -477,9 +557,13 @@ class LiveViewportRelay:
                     frame = params.get("frame") or {}
                     if not frame.get("parentId"):
                         self._current_url = str(frame.get("url") or self._current_url)
-                        self._needs_screencast_refresh_at = time.monotonic() + 0.15
+                        if self.has_ws_clients:
+                            self._needs_screencast_refresh_at = time.monotonic() + 0.15
+                            self._signal_housekeep()
                 elif method == "Page.loadEventFired" and msg.get("sessionId") == self._cdp_session_id:
-                    self._needs_screencast_refresh_at = time.monotonic() + 0.05
+                    if self.has_ws_clients:
+                        self._needs_screencast_refresh_at = time.monotonic() + 0.05
+                        self._signal_housekeep()
                 elif method == "Target.targetInfoChanged":
                     info = params.get("targetInfo") or {}
                     if info.get("targetId") == self._target_id:
@@ -493,28 +577,40 @@ class LiveViewportRelay:
                             opener = info.get("openerId")
                             if opener == self._target_id or (time.monotonic() - self._last_user_click_ts) < 2.0:
                                 self._pending_switch_target = str(info.get("targetId") or "")
+                                self._signal_housekeep()
                 elif method == "Target.targetDestroyed":
                     dead_id = str(params.get("targetId") or "")
                     if dead_id in self._closing_targets:
                         self._closing_targets.discard(dead_id)
                     elif dead_id and dead_id == self._target_id:
                         self._pending_switch_target = "__FALLBACK__"
+                        self._signal_housekeep()
         except Exception as exc:
             self._last_error = str(exc)
         finally:
             self._closed = True
+            self._signal_housekeep()
             with self._reply_cond:
                 self._reply_cond.notify_all()
             with self._frame_cond:
                 self._frame_cond.notify_all()
 
     def _housekeep_loop(self) -> None:
-        """Handles async popup switches and periodic tab-bar metadata sync off the reader thread."""
+        """Handles async popup switches, idle screencast pause/reap, and periodic tab-bar sync."""
         last_meta = 0.0
         while not self._closed:
-            time.sleep(0.15)
+            now = time.monotonic()
+            wait_s = 1.0
+            if self._pending_switch_target:
+                wait_s = 0.0
+            elif self._needs_screencast_refresh_at:
+                wait_s = max(0.0, min(1.0, self._needs_screencast_refresh_at - now))
+            if wait_s > 0:
+                self._wake_event.wait(timeout=wait_s)
+            self._wake_event.clear()
             if self._closed:
                 break
+
             pending = self._pending_switch_target
             if pending:
                 self._pending_switch_target = ""
@@ -524,52 +620,72 @@ class LiveViewportRelay:
                         self._attach_and_start(tid)
                         if self._host_minimized and self._target_id:
                             launcher.activate_panel_window_fast()
-                    self._broadcast_meta()
+                    if self.has_ws_clients:
+                        self._broadcast_meta()
                 except Exception:
                     pass
                 continue
 
             now = time.monotonic()
-            if self._needs_screencast_refresh_at and now >= self._needs_screencast_refresh_at:
-                self._needs_screencast_refresh_at = 0.0
-                try:
-                    with self._op_lock:
-                        sid = self._cdp_session_id
-                        if sid and not self._closed:
-                            # Re-arm focus emulation & startScreencast across RenderFrameHost swaps
-                            try:
-                                self._call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid, timeout=1.5)
-                            except Exception:
-                                pass
-                            self._call(
-                                "Page.startScreencast",
-                                {
-                                    "format": "jpeg",
-                                    "quality": self.quality,
-                                    "maxWidth": self.max_width,
-                                    "maxHeight": self.max_height,
-                                    "everyNthFrame": 1,
-                                    "sendLastFrame": True,
-                                },
-                                session_id=sid,
-                                timeout=2.0,
-                            )
-                            shot = self._call(
-                                "Page.captureScreenshot",
-                                {"format": "jpeg", "quality": self.quality},
-                                session_id=sid,
-                                timeout=2.0,
-                            )
-                            b64 = shot.get("data") or ""
-                            if b64:
-                                self._store_and_emit_frame(b64, self._viewport_w, self._viewport_h)
-                    self._broadcast_meta()
-                except Exception:
-                    pass
-
             with self._clients_lock:
                 has_clients = bool(self._ws_clients)
-            if has_clients and (now - last_meta) >= 1.5:
+
+            if self._needs_screencast_refresh_at and now >= self._needs_screencast_refresh_at:
+                self._needs_screencast_refresh_at = 0.0
+                if has_clients:
+                    try:
+                        with self._op_lock:
+                            sid = self._cdp_session_id
+                            if sid and not self._closed:
+                                try:
+                                    self._call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid, timeout=1.5)
+                                except Exception:
+                                    pass
+                                self._call(
+                                    "Page.startScreencast",
+                                    self._screencast_params(),
+                                    session_id=sid,
+                                    timeout=2.0,
+                                )
+                                self._screencast_running = True
+                                shot = self._call(
+                                    "Page.captureScreenshot",
+                                    {"format": "jpeg", "quality": self.quality},
+                                    session_id=sid,
+                                    timeout=2.0,
+                                )
+                                b64 = shot.get("data") or ""
+                                if b64:
+                                    self._store_and_emit_frame(b64, self._viewport_w, self._viewport_h)
+                        self._broadcast_meta()
+                    except Exception:
+                        pass
+
+            if not has_clients:
+                no_client_since = self._no_client_since
+                if no_client_since is None:
+                    self._no_client_since = now
+                    no_client_since = now
+                idle_without_clients = now - no_client_since
+                if self._screencast_running and idle_without_clients >= self._IDLE_PAUSE_SEC:
+                    try:
+                        with self._op_lock:
+                            self._pause_screencast_locked()
+                    except Exception:
+                        pass
+                idle_since_activity = now - max(self._last_activity, no_client_since)
+                if idle_without_clients >= self._IDLE_CLOSE_SEC and idle_since_activity >= 30.0:
+                    cb = self._on_idle_close
+                    self.close()
+                    if callable(cb):
+                        try:
+                            cb(self.profile_id, self)
+                        except Exception:
+                            pass
+                    break
+                continue
+
+            if (now - last_meta) >= self._META_SYNC_SEC:
                 last_meta = now
                 self._broadcast_meta()
 
@@ -691,16 +807,10 @@ class LiveViewportRelay:
 
             self._call(
                 "Page.startScreencast",
-                {
-                    "format": "jpeg",
-                    "quality": self.quality,
-                    "maxWidth": self.max_width,
-                    "maxHeight": self.max_height,
-                    "everyNthFrame": 1,
-                    "sendLastFrame": True,
-                },
+                self._screencast_params(),
                 session_id=sid,
             )
+            self._screencast_running = True
 
             # Push immediate first frame so static pages render in <50ms with exact viewport metadata
             try:
@@ -768,17 +878,11 @@ class LiveViewportRelay:
         try:
             self._call(
                 "Page.startScreencast",
-                {
-                    "format": "jpeg",
-                    "quality": self.quality,
-                    "maxWidth": self.max_width,
-                    "maxHeight": self.max_height,
-                    "everyNthFrame": 1,
-                    "sendLastFrame": True,
-                },
+                self._screencast_params(),
                 session_id=sid,
                 timeout=1.5,
             )
+            self._screencast_running = True
             shot = self._call("Page.captureScreenshot", {"format": "jpeg", "quality": self.quality}, session_id=sid, timeout=2.0)
             if shot.get("data"):
                 self._store_and_emit_frame(shot["data"], self._viewport_w, self._viewport_h)
@@ -967,6 +1071,8 @@ class LiveViewportRelay:
         if self._closed:
             return
         self._closed = True
+        self._screencast_running = False
+        self._signal_housekeep()
         with self._clients_lock:
             clients = list(self._ws_clients)
             self._ws_clients.clear()
@@ -1131,6 +1237,14 @@ class LiveViewportManager:
             self._ws_server = _LoopbackWsServer(self)
         return self._ws_server
 
+    def _drop_relay_if_same(self, profile_id: str, relay: LiveViewportRelay) -> None:
+        with self._lock:
+            if self._relays.get(profile_id) is relay:
+                self._relays.pop(profile_id, None)
+                dead_tokens = [k for k, (pid, _) in self._tokens.items() if pid == profile_id]
+                for k in dead_tokens:
+                    self._tokens.pop(k, None)
+
     def get_or_create(
         self,
         profile_id: str,
@@ -1148,6 +1262,12 @@ class LiveViewportManager:
             if existing is not None:
                 if existing.is_alive:
                     existing.touch()
+                    if not passive and getattr(existing, "_passive", False):
+                        existing._passive = False
+                        existing._every_nth_frame = 2
+                        existing.max_width = max(existing.max_width, 1600)
+                        existing.max_height = max(existing.max_height, 1080)
+                        existing.quality = max(existing.quality, quality)
                     return existing
                 existing.close()
                 self._relays.pop(profile_id, None)
@@ -1160,6 +1280,7 @@ class LiveViewportManager:
                 stage_height=stage_height,
                 dpr=dpr,
                 passive=passive,
+                on_idle_close=self._drop_relay_if_same,
             )
             self._relays[profile_id] = relay
             return relay
@@ -1315,6 +1436,8 @@ class LiveViewportManager:
             return
         if relay.target_id != tid:
             relay._pending_switch_target = tid
+            if hasattr(relay, "_signal_housekeep"):
+                relay._signal_housekeep()
 
     def get_last_cursor(self, profile_id: str, max_age_s: float = 20.0) -> dict[str, Any] | None:
         relay = self.get(profile_id)

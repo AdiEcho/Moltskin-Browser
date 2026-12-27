@@ -525,19 +525,36 @@ def _auto_autofill_watcher(profile_id: str, profile_dir: Path, proc: subprocess.
     from . import email_otp, sms_otp, vault as secret_vault
 
     seen_keys: set[str] = set()
+    scanned_urls: dict[str, tuple[str, float]] = {}
     email_attempts: dict[str, int] = {}
     sms_attempts: dict[str, int] = {}
     filled_email_codes: set[str] = set()
     filled_sms_codes: set[str] = set()
-    delays = [1.8, 2.2, 3.0, 4.0]
+    startup_delays = [2.0, 3.0, 4.5]
     step = 0
+    idle_streak = 0
+    cred_cache_at = 0.0
+    cred_ttl_sec = 15.0
+    u, p, t, plat_map, site_creds = "", "", "", {}, []
+    bound_email_pid = ""
+    has_bound_email_oauth = False
+    bound_sms_phone = ""
+
     while proc.poll() is None:
-        wait_s = delays[step] if step < len(delays) else 4.5
+        if step < len(startup_delays):
+            wait_s = startup_delays[step]
+        elif not (u or p or t or plat_map or site_creds or bound_email_pid or has_bound_email_oauth or bound_sms_phone):
+            wait_s = 20.0
+        else:
+            wait_s = min(15.0, 5.0 + idle_streak * 2.5)
         step += 1
         time.sleep(wait_s)
-        bound_email_pid = ""
-        bound_sms_phone = ""
-        if proc.poll() is None:
+        if proc.poll() is not None:
+            break
+
+        now_mono = time.monotonic()
+        if cred_cache_at == 0.0 or (now_mono - cred_cache_at) >= cred_ttl_sec:
+            cred_cache_at = now_mono
             try:
                 (u, p, t), plat_map, site_creds = secret_vault.resolve_profile_autofill(profile_id)
             except Exception:  # noqa: BLE001
@@ -554,11 +571,9 @@ def _auto_autofill_watcher(profile_id: str, profile_dir: Path, proc: subprocess.
                 bound_email_pid = ""
                 has_bound_email_oauth = False
                 bound_sms_phone = ""
-        else:
-            break
+
         if not (u or p or t or plat_map or site_creds or bound_email_pid or has_bound_email_oauth or bound_sms_phone):
-            if step >= len(delays):
-                time.sleep(5.5)
+            idle_streak = min(idle_streak + 1, 6)
             continue
         filled: list[str] = []
         if plat_map or site_creds:
@@ -568,14 +583,21 @@ def _auto_autofill_watcher(profile_id: str, profile_dir: Path, proc: subprocess.
                     platform_credentials=plat_map,
                     site_credentials=site_creds,
                     seen_keys=seen_keys,
+                    scanned_urls=scanned_urls,
+                    rescan_interval_sec=25.0,
                 )
                 if filled:
+                    idle_streak = 0
                     db.log("profile.autofill", profile_id, {"filled": filled, "auto": True})
+                else:
+                    idle_streak = min(idle_streak + 1, 6)
             except Exception:  # noqa: BLE001
-                pass
+                idle_streak = min(idle_streak + 1, 6)
+        else:
+            idle_streak = min(idle_streak + 1, 6)
 
         # Automatic Email / SMS OTP extraction & fill when an empty OTP box is waiting and totp wasn't just filled
-        if (bound_email_pid or bound_sms_phone) and "totp" not in filled and proc.poll() is None:
+        if (bound_email_pid or has_bound_email_oauth or bound_sms_phone) and "totp" not in filled and proc.poll() is None:
             try:
                 det = email_otp.detect_target_otp_field(profile_dir)
                 if det.get("found") and det.get("is_empty") and not det.get("user_typing"):
@@ -1780,6 +1802,32 @@ def check_closed_macos_windows(*, force_platform: bool = False) -> list[str]:
         except Exception:  # noqa: BLE001 - best-effort auto-quit must never crash watcher
             pass
     return closed_ids
+
+
+def macos_window_watch_interval() -> float:
+    """Return adaptive poll interval for macOS window-close watcher to minimize idle CPU/SQLite wakeups."""
+    if sys.platform != "darwin" or config.FORCE_HEADLESS:
+        return 4.0
+    try:
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT s.id FROM sessions s JOIN profiles p ON p.id=s.profile_id "
+                "WHERE s.state='running' AND p.engine='chromium' AND COALESCE(p.headless, 0)=0"
+            ).fetchall()
+    except Exception:  # noqa: BLE001
+        return 3.0
+    if not rows:
+        return 4.0
+    with _window_watch_lock:
+        native_snap = set(_native_quit_sessions)
+        headless_snap = set(_headless_sessions)
+    active_windowed = [r["id"] for r in rows if r["id"] not in headless_snap]
+    if not active_windowed:
+        return 4.0
+    # Native Patch 0002 kernels exit cleanly on last window close without needing 1.2s CDP polling.
+    if all(sid in native_snap for sid in active_windowed):
+        return 3.0
+    return 1.2
 
 
 def reap_stale(*, profile_ids: list[str] | None = None) -> int:
