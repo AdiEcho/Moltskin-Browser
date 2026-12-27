@@ -73,12 +73,14 @@ def test_fresh_install_seeds_host_os_coherent_fingerprints_for_all_22_starter_pr
     hw_signatures = set()
     for r in rows:
         assert r["chromium_platform"].startswith(expected_os_prefix)
-        assert r["chromium_user_agent"].startswith("Mozilla/5.0 ")
+        # Issue #144: same-OS starter profiles leave UA blank for native kernel UA and follow profile_defaults
+        assert r["chromium_user_agent"] == ""
         assert r["chromium_screen"] != ""
         assert r["browser_window_size"] != ""
         assert int(r["chromium_hardware_concurrency"]) >= 4
         assert int(r["chromium_device_memory"]) >= 4
-        assert r["webrtc_policy"] == "proxy"
+        assert r["local_fonts"] == "restricted"
+        assert r["webrtc_policy"] == "standard"
         assert r["geolocation"] == "auto"
         assert int(r["locale_auto"]) == 1
         if host_platform.family in ("macos", "windows"):
@@ -118,7 +120,7 @@ def test_backfill_upgrades_blank_legacy_starter_profiles_once(data_dir):
 
     assert row["chromium_platform"] != ""
     assert row["chromium_screen"] != ""
-    assert row["chromium_user_agent"] != ""
+    assert row["chromium_user_agent"] == ""
     assert int(row["chromium_hardware_concurrency"]) >= 4
     assert row["webrtc_policy"] == "proxy"
     assert row["geolocation"] == "auto"

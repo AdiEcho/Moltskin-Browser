@@ -292,8 +292,8 @@ def _index_to_col_letters(idx: int) -> str:
 
 
 def _safe_xml_from_bytes(raw: bytes) -> ET.Element:
-    head = raw[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
+    upper = raw.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
         raise TableImportError("表格包含不安全的 XML 实体声明，已拒绝解析")
     try:
         return ET.fromstring(raw)

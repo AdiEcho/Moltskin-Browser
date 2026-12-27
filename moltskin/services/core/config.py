@@ -301,6 +301,7 @@ DEFAULTS = {
     "auto_open_default_browser": False,
     "background_resident": True,
     "quit_on_last_window_close": True,
+    "keep_background_windows_active": False,
     "ui_mode": "light",
     "social_notify_desktop": True,
     "social_notify_on_success": False,
@@ -356,10 +357,13 @@ def validate_startup_urls(value: list[str]) -> list[str]:
             continue
         if (len(url) > 1024 or not url.isascii() or not url.isprintable()
                 or any(ch.isspace() for ch in url) or url.startswith("-")):
-            raise ValueError("启动网址仅支持最长 1024 字符的 HTTP/HTTPS 网址，且不能包含空白字符。")
+            raise ValueError("启动网址仅支持最长 1024 字符的 HTTP/HTTPS 网址或 about:blank，且不能包含空白字符。")
+        if url.lower() == "about:blank":
+            cleaned.append("about:blank")
+            continue
         parsed = urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("启动网址必须以 http:// 或 https:// 开头并包含有效域名。")
+            raise ValueError("启动网址必须以 http:// 或 https:// 开头并包含有效域名（或使用 about:blank）。")
         cleaned.append(url)
     if len(cleaned) > MAX_STARTUP_URLS:
         raise ValueError(f"自定义启动网址最多支持 {MAX_STARTUP_URLS} 个标签页。")

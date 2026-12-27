@@ -1189,6 +1189,36 @@ def _extract_models_from_payload(payload: Any, *, strip_models_prefix: bool = Fa
     return out
 
 
+def _url_origin_key(raw_url: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit((raw_url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, int(port))
+
+
+def _guard_stored_key_origin(
+    *,
+    provider_id: str,
+    base_url_override: str,
+    api_key_override: str,
+    stored_key: str,
+) -> None:
+    """Never send a stored provider API key to a caller-supplied base_url on a different origin."""
+    override_url = (base_url_override or "").strip()
+    if not override_url or (api_key_override or "").strip() or not stored_key:
+        return
+    saved_base = resolve_model_target("", provider_override=provider_id)["base_url"]
+    ov_origin = _url_origin_key(override_url)
+    saved_origin = _url_origin_key(saved_base)
+    if ov_origin is None or saved_origin is None or ov_origin != saved_origin:
+        raise AgentError(
+            "修改接口地址（Base URL）时必须同时显式填写 API Key，已拒绝将已保存的密钥发送到其他域名"
+        )
+
+
 def fetch_provider_models(
     *,
     provider_override: str = "",
@@ -1209,6 +1239,12 @@ def fetch_provider_models(
     if not base_url or not base_url.startswith(("http://", "https://")):
         raise AgentError("请先填写以 http:// 或 https:// 开头的接口地址（Base URL）")
 
+    _guard_stored_key_origin(
+        provider_id=prov_id,
+        base_url_override=base_url_override,
+        api_key_override=api_key_override,
+        stored_key=str(target["api_key"] or ""),
+    )
     key = (api_key_override or "").strip() or target["api_key"]
     headers: dict[str, str] = {"Accept": "application/json"}
     if key:
@@ -1466,6 +1502,12 @@ def test_deepseek_connection(
     def _record(pid: str, **kw: Any) -> None:
         if pristine:
             _persist_provider_test_telemetry(pid, **kw)
+    _guard_stored_key_origin(
+        provider_id=prov_id,
+        base_url_override=base_url_override,
+        api_key_override=api_key_override,
+        stored_key=str(target["api_key"] or ""),
+    )
     key = api_key_override.strip() or target["api_key"]
     if not key and _is_local_url(target["base_url"]):
         key = "local"

@@ -113,6 +113,15 @@ def _create_new_store_profile(conn: sqlite3.Connection, payload: dict[str, Any])
     guard_on = 1 if payload.get("store_guard_enabled", True) else 0
     bound_ip = (str(payload.get("bound_exit_ip") or px_exit_ip).strip()) if guard_on else ""
 
+    from .. import profile_defaults
+
+    defs = profile_defaults.get_profile_defaults()
+    eff_local_fonts = str(defs.get("local_fonts") or "restricted")
+    eff_webrtc = "proxy" if proxy_id else str(defs.get("webrtc_policy") or "standard")
+    eff_canvas_noise = int(bool(defs.get("chromium_canvas_noise", False)))
+    eff_audio_noise = int(bool(defs.get("chromium_audio_noise", False)))
+    eff_ua = str(preset.get("chromium_user_agent") or "") if preset.get("cross_os") else ""
+
     conn.execute(
         """
         INSERT INTO profiles (
@@ -120,7 +129,7 @@ def _create_new_store_profile(conn: sqlite3.Connection, payload: dict[str, Any])
           chromium_platform, chromium_user_agent, chromium_webgl,
           chromium_screen, browser_window_size,
           browser_language, browser_timezone, locale_auto,
-          geolocation, webrtc_policy,
+          local_fonts, geolocation, webrtc_policy,
           chromium_hardware_concurrency, chromium_device_memory,
           chromium_canvas_noise, chromium_audio_noise,
           startup_page, startup_urls, social_platform,
@@ -131,9 +140,9 @@ def _create_new_store_profile(conn: sqlite3.Connection, payload: dict[str, Any])
           ?, ?, ?,
           ?, ?,
           ?, ?, 1,
-          'auto', 'proxy',
+          ?, 'auto', ?,
           ?, ?,
-          1, 1,
+          ?, ?,
           'custom', ?, ?,
           ?, ?,
           ?, 'ready', ?, ?
@@ -146,14 +155,18 @@ def _create_new_store_profile(conn: sqlite3.Connection, payload: dict[str, Any])
             proxy_id,
             json.dumps([raw_plat, f"{region}站", "防关联"], ensure_ascii=False),
             preset["chromium_platform"],
-            preset["chromium_user_agent"],
+            eff_ua,
             preset["chromium_webgl"],
             preset["chromium_screen"],
             preset["browser_window_size"],
             lang,
             tz,
+            eff_local_fonts,
+            eff_webrtc,
             preset["chromium_hardware_concurrency"],
             preset["chromium_device_memory"],
+            eff_canvas_noise,
+            eff_audio_noise,
             json.dumps([seller_url], ensure_ascii=False),
             plat_slug,
             guard_on,

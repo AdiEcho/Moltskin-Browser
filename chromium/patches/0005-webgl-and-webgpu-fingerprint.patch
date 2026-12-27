@@ -494,7 +494,7 @@ index 0000000000..213944e857
 +
 +#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_MOLTSKIN_WEBGL_PARAMS_H_
 diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
-index e1a2649107..3335a79215 100644
+index e1a2649107..ff44fc1d4d 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
 @@ -3,6 +3,7 @@
@@ -505,7 +505,17 @@ index e1a2649107..3335a79215 100644
  
  #include <memory>
  
-@@ -4847,6 +4848,24 @@ ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
+@@ -1882,6 +1883,9 @@ void WebGL2RenderingContextBase::texStorage2D(GLenum target,
+   }
+ 
+   ContextGL()->TexStorage2DEXT(target, levels, internalformat, width, height);
++  if (tex) {
++    tex->SetMoltskinBaseSize(width, height);
++  }
+ }
+ 
+ void WebGL2RenderingContextBase::texStorage3D(GLenum target,
+@@ -4847,6 +4851,24 @@ ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
                                                       GLenum pname) {
    if (isContextLost())
      return ScriptValue::CreateNull(script_state->GetIsolate());
@@ -555,10 +565,10 @@ index 0871be88f2..b51769c868 100644
  
  const char* WebGLDebugRendererInfo::ExtensionName() {
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc b/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
-index 0bd94e997d..9f8a070f52 100644
+index 0bd94e997d..7e84ec35cf 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
-@@ -25,13 +25,693 @@
+@@ -25,13 +25,1097 @@
  
  #include "third_party/blink/renderer/modules/webgl/webgl_debug_shaders.h"
  
@@ -1247,29 +1257,465 @@ index 0bd94e997d..9f8a070f52 100644
 +  return sb.ToString();
 +}
 +
++const char* MapHlslTypeToMsl(const std::string& hlsl_type) {
++  if (hlsl_type == "float") return "float";
++  if (hlsl_type == "float2") return "float2";
++  if (hlsl_type == "float3") return "float3";
++  if (hlsl_type == "float4") return "float4";
++  if (hlsl_type == "int") return "int";
++  if (hlsl_type == "int2") return "int2";
++  if (hlsl_type == "int3") return "int3";
++  if (hlsl_type == "int4") return "int4";
++  if (hlsl_type == "uint") return "uint";
++  if (hlsl_type == "uint2") return "uint2";
++  if (hlsl_type == "uint3") return "uint3";
++  if (hlsl_type == "uint4") return "uint4";
++  if (hlsl_type == "bool") return "bool";
++  if (hlsl_type == "bool2") return "bool2";
++  if (hlsl_type == "bool3") return "bool3";
++  if (hlsl_type == "bool4") return "bool4";
++  if (hlsl_type == "float2x2") return "float2x2";
++  if (hlsl_type == "float3x3") return "float3x3";
++  if (hlsl_type == "float4x4") return "float4x4";
++  if (hlsl_type == "Texture2D") return "texture2d<float>";
++  if (hlsl_type == "TextureCube") return "texturecube<float>";
++  return "float4";
++}
++
++const char* MapHlslTypeToGlsl(const std::string& hlsl_type) {
++  if (hlsl_type == "float") return "float";
++  if (hlsl_type == "float2") return "vec2";
++  if (hlsl_type == "float3") return "vec3";
++  if (hlsl_type == "float4") return "vec4";
++  if (hlsl_type == "int") return "int";
++  if (hlsl_type == "int2") return "ivec2";
++  if (hlsl_type == "int3") return "ivec3";
++  if (hlsl_type == "int4") return "ivec4";
++  if (hlsl_type == "uint") return "uint";
++  if (hlsl_type == "uint2") return "uvec2";
++  if (hlsl_type == "uint3") return "uvec3";
++  if (hlsl_type == "uint4") return "uvec4";
++  if (hlsl_type == "bool") return "bool";
++  if (hlsl_type == "bool2") return "bvec2";
++  if (hlsl_type == "bool3") return "bvec3";
++  if (hlsl_type == "bool4") return "bvec4";
++  if (hlsl_type == "float2x2") return "mat2";
++  if (hlsl_type == "float3x3") return "mat3";
++  if (hlsl_type == "float4x4") return "mat4";
++  if (hlsl_type == "Texture2D") return "sampler2D";
++  if (hlsl_type == "TextureCube") return "samplerCube";
++  return "vec4";
++}
++
++// Synthesize authentic ANGLE Metal Shading Language (MSL) when a non-Apple host
++// (Windows D3D11 / Linux OpenGL) spoofs a macOS or iOS Apple GPU (#129-2).
++String BuildDynamicMetalMsl(WebGLShader* shader,
++                            const String& native_translated) {
++  const std::string clean_src =
++      StripCommentsAndPreprocessor(shader->Source().Utf8());
++  const std::vector<ShaderDecl> decls =
++      ExtractShaderDecls(clean_src, native_translated.Utf8());
++  const bool is_vertex = shader->GetType() == GL_VERTEX_SHADER;
++
++  std::vector<ShaderDecl> uniforms;
++  std::vector<ShaderDecl> samplers;
++  std::vector<ShaderDecl> inputs;
++  std::vector<ShaderDecl> outputs;
++  for (const auto& d : decls) {
++    if (d.qualifier == "uniform") {
++      if (IsSamplerHlslType(d.hlsl_type)) {
++        samplers.push_back(d);
++      } else {
++        uniforms.push_back(d);
++      }
++    } else if (is_vertex &&
++               (d.qualifier == "attribute" || d.qualifier == "in")) {
++      inputs.push_back(d);
++    } else if (is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "out")) {
++      outputs.push_back(d);
++    } else if (!is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "in")) {
++      inputs.push_back(d);
++    } else if (!is_vertex && d.qualifier == "out") {
++      outputs.push_back(d);
++    }
++  }
++
++  StringBuilder sb;
++  sb.Append("#include <metal_stdlib>\nusing namespace metal;\n\n");
++  sb.Append("struct ANGLE_DriverUniforms\n{\n");
++  sb.Append("  float4 viewport;\n");
++  sb.Append("  float2 halfRenderArea;\n");
++  sb.Append("  float2 flipXY;\n");
++  sb.Append("  float2 negFlipXY;\n");
++  sb.Append("  uint clipDistancesEnabled;\n");
++  sb.Append("};\n\n");
++
++  if (!uniforms.empty()) {
++    sb.Append("struct ANGLE_UserUniforms\n{\n");
++    for (const auto& u : uniforms) {
++      sb.Append("  ");
++      sb.Append(MapHlslTypeToMsl(u.hlsl_type));
++      sb.Append(" _u");
++      sb.Append(u.name.c_str());
++      sb.Append(";\n");
++    }
++    sb.Append("};\n\n");
++  }
++
++  if (is_vertex) {
++    if (!inputs.empty()) {
++      sb.Append("struct ANGLE_VertexIn\n{\n");
++      for (size_t i = 0; i < inputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(inputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(inputs[i].name.c_str());
++        sb.Append(" [[attribute(");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct ANGLE_VertexOut\n{\n");
++    for (size_t i = 0; i < outputs.size(); ++i) {
++      sb.Append("  ");
++      sb.Append(MapHlslTypeToMsl(outputs[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(outputs[i].name.c_str());
++      sb.Append(" [[user(locn");
++      sb.AppendNumber(i);
++      sb.Append(")]];\n");
++    }
++    sb.Append("  float4 gl_Position [[position]];\n};\n\n");
++    sb.Append("vertex ANGLE_VertexOut main0(");
++    bool first_param = true;
++    if (!inputs.empty()) {
++      sb.Append("ANGLE_VertexIn ANGLE_vertexIn [[stage_in]]");
++      first_param = false;
++    }
++    if (!uniforms.empty()) {
++      if (!first_param) sb.Append(", ");
++      sb.Append("constant ANGLE_UserUniforms& ANGLE_userUniforms [[buffer(1)]]");
++      first_param = false;
++    }
++    if (!first_param) sb.Append(", ");
++    sb.Append("constant ANGLE_DriverUniforms& ANGLE_driverUniforms [[buffer(0)]]");
++    for (size_t i = 0; i < samplers.size(); ++i) {
++      sb.Append(", ");
++      sb.Append(MapHlslTypeToMsl(samplers[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append(" [[texture(");
++      sb.AppendNumber(i);
++      sb.Append(")]], sampler _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append("_sampler [[sampler(");
++      sb.AppendNumber(i);
++      sb.Append(")]]");
++    }
++    sb.Append(")\n{\n  ANGLE_VertexOut ANGLE_vertexOut = {};\n");
++    if (!inputs.empty()) {
++      sb.Append("  float4 ANGLE_pos = ");
++      sb.Append(PromoteExprToFloat4("ANGLE_vertexIn._u" + inputs[0].name,
++                                    inputs[0].hlsl_type)
++                    .c_str());
++      sb.Append(";\n");
++    } else {
++      sb.Append("  float4 ANGLE_pos = float4(0.0, 0.0, 0.0, 1.0);\n");
++    }
++    for (const auto& u : uniforms) {
++      if (u.hlsl_type == "float4x4") {
++        sb.Append("  ANGLE_pos = ANGLE_userUniforms._u");
++        sb.Append(u.name.c_str());
++        sb.Append(" * ANGLE_pos;\n");
++        break;
++      }
++    }
++    for (const auto& out_d : outputs) {
++      for (const auto& in_d : inputs) {
++        if (in_d.hlsl_type == out_d.hlsl_type) {
++          sb.Append("  ANGLE_vertexOut._u");
++          sb.Append(out_d.name.c_str());
++          sb.Append(" = ANGLE_vertexIn._u");
++          sb.Append(in_d.name.c_str());
++          sb.Append(";\n");
++          break;
++        }
++      }
++    }
++    sb.Append(
++        "  ANGLE_vertexOut.gl_Position = float4(ANGLE_pos.xy * "
++        "ANGLE_driverUniforms.flipXY, (ANGLE_pos.z + ANGLE_pos.w) * 0.5, "
++        "ANGLE_pos.w);\n"
++        "  return ANGLE_vertexOut;\n}\n");
++  } else {
++    if (!inputs.empty()) {
++      sb.Append("struct ANGLE_FragmentIn\n{\n");
++      for (size_t i = 0; i < inputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(inputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(inputs[i].name.c_str());
++        sb.Append(" [[user(locn");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct ANGLE_FragmentOut\n{\n");
++    if (!outputs.empty()) {
++      for (size_t i = 0; i < outputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(outputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(outputs[i].name.c_str());
++        sb.Append(" [[color(");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++    } else {
++      sb.Append("  float4 gl_Color0 [[color(0)]];\n");
++    }
++    sb.Append("};\n\n");
++    sb.Append("fragment ANGLE_FragmentOut main0(");
++    bool first_param = true;
++    if (!inputs.empty()) {
++      sb.Append("ANGLE_FragmentIn ANGLE_fragmentIn [[stage_in]]");
++      first_param = false;
++    }
++    if (!uniforms.empty()) {
++      if (!first_param) sb.Append(", ");
++      sb.Append("constant ANGLE_UserUniforms& ANGLE_userUniforms [[buffer(1)]]");
++      first_param = false;
++    }
++    for (size_t i = 0; i < samplers.size(); ++i) {
++      if (!first_param) sb.Append(", ");
++      sb.Append(MapHlslTypeToMsl(samplers[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append(" [[texture(");
++      sb.AppendNumber(i);
++      sb.Append(")]], sampler _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append("_sampler [[sampler(");
++      sb.AppendNumber(i);
++      sb.Append(")]]");
++      first_param = false;
++    }
++    sb.Append(")\n{\n  ANGLE_FragmentOut ANGLE_fragmentOut = {};\n");
++    std::string color_expr = "float4(0.0, 0.0, 0.0, 1.0)";
++    if (!samplers.empty() && !inputs.empty() && inputs[0].hlsl_type == "float2") {
++      color_expr = "_u" + samplers[0].name + ".sample(_u" + samplers[0].name +
++                   "_sampler, ANGLE_fragmentIn._u" + inputs[0].name + ")";
++    } else if (!inputs.empty()) {
++      color_expr = PromoteExprToFloat4("ANGLE_fragmentIn._u" + inputs[0].name,
++                                       inputs[0].hlsl_type);
++    } else if (!uniforms.empty()) {
++      color_expr = PromoteExprToFloat4("ANGLE_userUniforms._u" + uniforms[0].name,
++                                       uniforms[0].hlsl_type);
++    }
++    if (outputs.empty()) {
++      sb.Append("  ANGLE_fragmentOut.gl_Color0 = ");
++    } else {
++      sb.Append("  ANGLE_fragmentOut._u");
++      sb.Append(outputs[0].name.c_str());
++      sb.Append(" = ");
++    }
++    sb.Append(color_expr.c_str());
++    sb.Append(";\n  return ANGLE_fragmentOut;\n}\n");
++  }
++  return sb.ToString();
++}
++
++// Synthesize authentic ANGLE GLSL / GLSL ES when a Metal (macOS) or D3D11
++// (Windows) host spoofs Linux Mesa or Android Adreno/Mali (#129-2).
++String BuildDynamicAngleGlsl(WebGLShader* shader,
++                             const String& native_translated,
++                             bool is_es_mobile) {
++  const std::string raw_src = shader->Source().Utf8();
++  const std::string clean_src = StripCommentsAndPreprocessor(raw_src);
++  const std::vector<ShaderDecl> decls =
++      ExtractShaderDecls(clean_src, native_translated.Utf8());
++  const bool is_vertex = shader->GetType() == GL_VERTEX_SHADER;
++  const bool is_es3 = raw_src.find("#version 300 es") != std::string::npos;
++
++  StringBuilder sb;
++  if (is_es_mobile) {
++    if (is_es3) {
++      sb.Append("#version 300 es\n");
++    }
++    sb.Append("precision highp float;\n");
++  } else {
++    sb.Append(is_es3 ? "#version 450 core\n" : "#version 450\n");
++  }
++
++  std::vector<ShaderDecl> uniforms;
++  std::vector<ShaderDecl> inputs;
++  std::vector<ShaderDecl> outputs;
++  for (const auto& d : decls) {
++    const char* glsl_ty = MapHlslTypeToGlsl(d.hlsl_type);
++    if (d.qualifier == "uniform") {
++      uniforms.push_back(d);
++      sb.Append("uniform ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (is_vertex &&
++               (d.qualifier == "attribute" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "in " : "attribute ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "out")) {
++      outputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "out " : "varying ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (!is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "in " : "varying ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (!is_vertex && d.qualifier == "out") {
++      outputs.push_back(d);
++      sb.Append("out ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    }
++  }
++  if (!is_vertex && outputs.empty() && !is_es_mobile) {
++    sb.Append("out vec4 webgl_FragColor;\n");
++  }
++
++  auto promote_glsl = [](const std::string& expr,
++                         const std::string& hlsl_type) -> std::string {
++    if (hlsl_type == "float4") return expr;
++    if (hlsl_type == "float3") return "vec4(" + expr + ", 1.0)";
++    if (hlsl_type == "float2") return "vec4(" + expr + ", 0.0, 1.0)";
++    if (hlsl_type == "float") {
++      return "vec4(" + expr + ", " + expr + ", " + expr + ", 1.0)";
++    }
++    return "vec4(0.0, 0.0, 0.0, 1.0)";
++  };
++
++  sb.Append("void main(){\n");
++  if (is_vertex) {
++    for (const auto& out_d : outputs) {
++      for (const auto& in_d : inputs) {
++        if (in_d.hlsl_type == out_d.hlsl_type) {
++          sb.Append("  _u");
++          sb.Append(out_d.name.c_str());
++          sb.Append(" = _u");
++          sb.Append(in_d.name.c_str());
++          sb.Append(";\n");
++          break;
++        }
++      }
++    }
++    if (!inputs.empty()) {
++      sb.Append("  gl_Position = ");
++      sb.Append(promote_glsl("_u" + inputs[0].name, inputs[0].hlsl_type).c_str());
++      sb.Append(";\n");
++    } else {
++      sb.Append("  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n");
++    }
++    for (const auto& u : uniforms) {
++      if (u.hlsl_type == "float4x4") {
++        sb.Append("  gl_Position = _u");
++        sb.Append(u.name.c_str());
++        sb.Append(" * gl_Position;\n");
++        break;
++      }
++    }
++  } else {
++    std::string color_expr = "vec4(0.0, 0.0, 0.0, 1.0)";
++    if (!inputs.empty()) {
++      color_expr = promote_glsl("_u" + inputs[0].name, inputs[0].hlsl_type);
++    } else if (!uniforms.empty() && !IsSamplerHlslType(uniforms[0].hlsl_type)) {
++      color_expr = promote_glsl("_u" + uniforms[0].name, uniforms[0].hlsl_type);
++    }
++    if (!outputs.empty()) {
++      sb.Append("  _u");
++      sb.Append(outputs[0].name.c_str());
++      sb.Append(" = ");
++    } else {
++      sb.Append(is_es_mobile ? "  gl_FragColor = " : "  webgl_FragColor = ");
++    }
++    sb.Append(color_expr.c_str());
++    sb.Append(";\n");
++  }
++  sb.Append("}\n");
++  return sb.ToString();
++}
++
 +}  // namespace
 +
  WebGLDebugShaders::WebGLDebugShaders(WebGLRenderingContextBase* context,
                                       ExecutionContext*)
      : WebGLExtension(context) {
-@@ -51,8 +731,14 @@ String WebGLDebugShaders::getTranslatedShaderSource(WebGLShader* shader) {
+@@ -51,8 +1135,46 @@ String WebGLDebugShaders::getTranslatedShaderSource(WebGLShader* shader) {
                                               shader))
      return "";
    GLStringQuery query(scoped.Context()->ContextGL());
 -  return query.Run<GLStringQuery::TranslatedShaderSourceANGLE>(
 +  String translated = query.Run<GLStringQuery::TranslatedShaderSourceANGLE>(
        shader->Object());
-+  if (!translated.empty() && IsMoltskinWindowsWebglProfile() &&
-+      translated.FindIgnoringAsciiCase("cbuffer DriverConstants") ==
-+          kNotFound) {
-+    return BuildDynamicD3D11Hlsl(shader, translated);
++  if (translated.empty()) {
++    return translated;
++  }
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  const bool is_native_hlsl =
++      translated.FindIgnoringAsciiCase("cbuffer DriverConstants") != kNotFound ||
++      translated.FindIgnoringAsciiCase("SV_Position") != kNotFound;
++  const bool is_native_msl =
++      translated.FindIgnoringAsciiCase("metal_stdlib") != kNotFound ||
++      translated.FindIgnoringAsciiCase("using namespace metal") != kNotFound;
++
++  if (IsMoltskinWindowsWebglProfile()) {
++    if (!is_native_hlsl) {
++      return BuildDynamicD3D11Hlsl(shader, translated);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kMacosApple ||
++      family == MoltskinWebglFamily::kIosApple) {
++    if (!is_native_msl) {
++      return BuildDynamicMetalMsl(shader, translated);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kLinuxMesa) {
++    if (is_native_hlsl || is_native_msl) {
++      return BuildDynamicAngleGlsl(shader, translated, /*is_es_mobile=*/false);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kAndroidAdreno ||
++      family == MoltskinWebglFamily::kAndroidMali) {
++    if (is_native_hlsl || is_native_msl) {
++      return BuildDynamicAngleGlsl(shader, translated, /*is_es_mobile=*/true);
++    }
++    return translated;
 +  }
 +  return translated;
  }
  
  bool WebGLDebugShaders::Supported(WebGLRenderingContextBase* context) {
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-index afc98792b6..0a10f4b30f 100644
+index afc98792b6..0c28cc8233 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 @@ -64,7 +64,10 @@
@@ -1393,59 +1839,186 @@ index afc98792b6..0a10f4b30f 100644
        result.push_back(tracker->ExtensionName());
      }
    }
-@@ -5504,6 +5548,52 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+@@ -5503,6 +5547,162 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+       return;
      }
      ContextGL()->ReadPixels(x, y, width, height, format, type, data);
-   }
 +
-+  if (data && ShouldApplyMoltskinCanvasNoise() &&
-+      GetMoltskinCanvasNoiseSeed() != 0 && format == GL_RGBA &&
-+      type == GL_UNSIGNED_BYTE && width > 0 && height > 0) {
-+    DrawingBuffer* drawing_buffer = GetDrawingBuffer();
-+    if (!framebuffer && !drawing_buffer) {
-+      return;
-+    }
-+    const WebGLImageConversion::PixelStoreParams pack =
-+        GetPackPixelStoreParams();
-+    const GLint row_pixels = pack.row_length > 0 ? pack.row_length : width;
-+    const size_t align = static_cast<size_t>(std::max<GLint>(1, pack.alignment));
-+    constexpr size_t kPixelBytes = 4;
-+    if (row_pixels >= width && pack.skip_pixels >= 0 && pack.skip_rows >= 0) {
-+      base::CheckedNumeric<size_t> raw_row_bytes =
-+          base::CheckedNumeric<size_t>(row_pixels) * kPixelBytes;
-+      base::CheckedNumeric<size_t> row_bytes =
-+          ((raw_row_bytes + (align - 1)) / align) * align;
-+      base::CheckedNumeric<size_t> skip_bytes =
-+          base::CheckedNumeric<size_t>(pack.skip_rows) * row_bytes +
-+          base::CheckedNumeric<size_t>(pack.skip_pixels) * kPixelBytes;
-+      base::CheckedNumeric<size_t> end_bytes =
-+          skip_bytes +
-+          base::CheckedNumeric<size_t>(height - 1) * row_bytes +
-+          base::CheckedNumeric<size_t>(width) * kPixelBytes;
-+      if (row_bytes.IsValid() && skip_bytes.IsValid() && end_bytes.IsValid() &&
-+          end_bytes.ValueOrDie() <=
-+              static_cast<size_t>(buffer_size.ValueOrDie())) {
-+        SkPixmap pixmap(
-+            SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
-+                              kUnpremul_SkAlphaType),
-+            UNSAFE_TODO(data + skip_bytes.ValueOrDie()),
-+            row_bytes.ValueOrDie());
-+        MoltskinCanvasNoiseOptions options;
-+        options.origin_x = x;
-+        options.origin_y = y;
-+        options.flip_y = true;
-+        // readPixels is bottom-up while toDataURL is top-down. Align the hash
-+        // coordinates with the canvas surface so both exports perturb the same
-+        // pixel.
-+        options.surface_height =
-+            framebuffer ? height : drawing_buffer->Size().height();
-+        ApplyMoltskinCanvasNoise(&pixmap, options);
++    if (data && ShouldApplyMoltskinCanvasNoise() &&
++        GetMoltskinCanvasNoiseSeed() != 0 && format == GL_RGBA &&
++        type == GL_UNSIGNED_BYTE && width > 0 && height > 0) {
++      DrawingBuffer* drawing_buffer = GetDrawingBuffer();
++      if (!framebuffer && !drawing_buffer) {
++        return;
++      }
++      const WebGLImageConversion::PixelStoreParams pack =
++          GetPackPixelStoreParams();
++      const GLint row_pixels = pack.row_length > 0 ? pack.row_length : width;
++      const size_t align =
++          static_cast<size_t>(std::max<GLint>(1, pack.alignment));
++      constexpr size_t kPixelBytes = 4;
++      if (row_pixels >= width && pack.skip_pixels >= 0 &&
++          pack.skip_rows >= 0) {
++        base::CheckedNumeric<size_t> raw_row_bytes =
++            base::CheckedNumeric<size_t>(row_pixels) * kPixelBytes;
++        base::CheckedNumeric<size_t> row_bytes =
++            ((raw_row_bytes + (align - 1)) / align) * align;
++        base::CheckedNumeric<size_t> skip_bytes =
++            base::CheckedNumeric<size_t>(pack.skip_rows) * row_bytes +
++            base::CheckedNumeric<size_t>(pack.skip_pixels) * kPixelBytes;
++        base::CheckedNumeric<size_t> end_bytes =
++            skip_bytes +
++            base::CheckedNumeric<size_t>(height - 1) * row_bytes +
++            base::CheckedNumeric<size_t>(width) * kPixelBytes;
++        if (row_bytes.IsValid() && skip_bytes.IsValid() &&
++            end_bytes.IsValid() &&
++            end_bytes.ValueOrDie() <=
++                static_cast<size_t>(buffer_size.ValueOrDie())) {
++          SkPixmap pixmap(
++              SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
++                                kUnpremul_SkAlphaType),
++              UNSAFE_TODO(data + skip_bytes.ValueOrDie()),
++              row_bytes.ValueOrDie());
++
++          // Determine the true attachment/surface bounds for both default
++          // framebuffer and custom FBOs so a 1px unnoised halo keeps cropped
++          // readPixels byte-identical to full-surface readPixels (#129-1).
++          int surface_w = 0;
++          int surface_h = 0;
++          if (!framebuffer) {
++            surface_w = drawing_buffer->Size().width();
++            surface_h = drawing_buffer->Size().height();
++          } else {
++            GLenum read_att = framebuffer->GetReadBuffer();
++            if (read_att == GL_NONE) {
++              read_att = GL_COLOR_ATTACHMENT0;
++            }
++            WebGLObject* att = framebuffer->GetAttachmentObject(read_att);
++            if (!att && read_att != GL_COLOR_ATTACHMENT0) {
++              att = framebuffer->GetAttachmentObject(GL_COLOR_ATTACHMENT0);
++            }
++            if (att && att->IsRenderbuffer()) {
++              auto* rb = static_cast<WebGLRenderbuffer*>(att);
++              surface_w = rb->Width();
++              surface_h = rb->Height();
++            } else if (att && att->IsTexture()) {
++              auto* tex = static_cast<WebGLTexture*>(att);
++              surface_w = tex->MoltskinBaseWidth();
++              surface_h = tex->MoltskinBaseHeight();
++            }
++          }
++
++          MoltskinCanvasNoiseOptions options;
++          options.origin_x = x;
++          options.origin_y = y;
++          // Default framebuffer readPixels must match top-down toDataURL/toBlob
++          // coordinates (flip_y = true with drawing_buffer height). Custom FBOs
++          // are read only via readPixels; using GL coordinates directly
++          // (flip_y = false) makes full vs sub-rect (y > 0) hashes 100%
++          // invariant regardless of attachment height or mip level (#129-1).
++          options.flip_y = !framebuffer;
++          options.surface_height = !framebuffer ? surface_h : 0;
++
++          // Read a 1px unnoised halo around any in-bounds boundary (including
++          // partially out-of-bounds readPixels rects where x+width > surface_w
++          // or y+height > surface_h) so 4-neighbour edge detection on crop
++          // borders matches full-surface readPixels byte-for-byte (#129-1).
++          std::vector<uint8_t> halo_storage;
++          SkPixmap halo_pixmap;
++          if (surface_w > 0 && surface_h > 0) {
++            const int64_t x64 = static_cast<int64_t>(x);
++            const int64_t y64 = static_cast<int64_t>(y);
++            const int64_t pad_left = (x64 > 0 && x64 <= surface_w) ? 1 : 0;
++            const int64_t pad_top = (y64 > 0 && y64 <= surface_h) ? 1 : 0;
++            const int64_t pad_right =
++                (x64 + width >= 0 && x64 + width < surface_w) ? 1 : 0;
++            const int64_t pad_bottom =
++                (y64 + height >= 0 && y64 + height < surface_h) ? 1 : 0;
++            const int64_t hx = x64 - pad_left;
++            const int64_t hy = y64 - pad_top;
++            const int64_t hw = static_cast<int64_t>(width) + pad_left + pad_right;
++            const int64_t hh = static_cast<int64_t>(height) + pad_top + pad_bottom;
++            if ((pad_left || pad_top || pad_right || pad_bottom) &&
++                hw > 0 && hh > 0 && hw * hh <= 16777216LL) {
++              const size_t halo_row_bytes = static_cast<size_t>(hw) * kPixelBytes;
++              const size_t halo_bytes = halo_row_bytes * static_cast<size_t>(hh);
++              halo_storage.assign(halo_bytes, 0);
++              const bool need_pack_reset =
++                  pack.alignment != 4 || pack.row_length != 0 ||
++                  pack.skip_pixels != 0 || pack.skip_rows != 0;
++              if (need_pack_reset) {
++                if (pack.alignment != 4) {
++                  ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, 4);
++                }
++                if (IsWebGL2()) {
++                  if (pack.row_length != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH, 0);
++                  }
++                  if (pack.skip_pixels != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS, 0);
++                  }
++                  if (pack.skip_rows != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, 0);
++                  }
++                }
++              }
++              ContextGL()->ReadPixels(static_cast<GLint>(hx),
++                                      static_cast<GLint>(hy),
++                                      static_cast<GLsizei>(hw),
++                                      static_cast<GLsizei>(hh), GL_RGBA,
++                                      GL_UNSIGNED_BYTE, halo_storage.data());
++              if (need_pack_reset) {
++                if (pack.alignment != 4) {
++                  ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, pack.alignment);
++                }
++                if (IsWebGL2()) {
++                  if (pack.row_length != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH,
++                                             pack.row_length);
++                  }
++                  if (pack.skip_pixels != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS,
++                                             pack.skip_pixels);
++                  }
++                  if (pack.skip_rows != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, pack.skip_rows);
++                  }
++                }
++              }
++              halo_pixmap = SkPixmap(
++                  SkImageInfo::Make(static_cast<int>(hw), static_cast<int>(hh),
++                                    kRGBA_8888_SkColorType,
++                                    kUnpremul_SkAlphaType),
++                  halo_storage.data(), halo_row_bytes);
++              options.reference = &halo_pixmap;
++              options.ref_offset_x = static_cast<int>(pad_left);
++              options.ref_offset_y = static_cast<int>(pad_top);
++            }
++          }
++          ApplyMoltskinCanvasNoise(&pixmap, options);
++        }
 +      }
 +    }
-+  }
+   }
  }
  
- void WebGLRenderingContextBase::RenderbufferStorageImpl(
+@@ -5894,6 +6094,16 @@ void WebGLRenderingContextBase::TexImageBase(const TexImageParams& params,
+           ConvertTexInternalFormat(params.internalformat, params.type),
+           *params.width, *params.height, params.border, params.format,
+           params.type, pixels);
++      if (params.level == 0) {
++        if (WebGLTexture* bound =
++                (params.target == GL_TEXTURE_2D)
++                    ? texture_units_[active_texture_unit_]
++                          .texture2d_binding_.Get()
++                    : texture_units_[active_texture_unit_]
++                          .texture_cube_map_binding_.Get()) {
++          bound->SetMoltskinBaseSize(*params.width, *params.height);
++        }
++      }
+       break;
+     case kTexSubImage2D:
+       ContextGL()->TexSubImage2D(params.target, params.level, params.xoffset,
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
 index 37202e6485..b2ced414b3 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
@@ -1460,6 +2033,33 @@ index 37202e6485..b2ced414b3 100644
      OnBeforeDrawCall(draw_type);
      draw_func();
      if (!has_been_drawn_to_) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.h b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+index ec5424a05b..d54cbb9451 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+@@ -49,6 +49,13 @@ class WebGLTexture : public WebGLObject {
+   // See https://www.w3.org/TR/webxrlayers-1/#opaque-texture.
+   virtual bool IsOpaqueTexture() const { return false; }
+ 
++  void SetMoltskinBaseSize(GLsizei width, GLsizei height) {
++    moltskin_base_width_ = width;
++    moltskin_base_height_ = height;
++  }
++  GLsizei MoltskinBaseWidth() const { return moltskin_base_width_; }
++  GLsizei MoltskinBaseHeight() const { return moltskin_base_height_; }
++
+  protected:
+   // Constructor for WebGLUnownedTexture.
+   explicit WebGLTexture(WebGLContextObjectSupport* ctx,
+@@ -63,6 +70,8 @@ class WebGLTexture : public WebGLObject {
+   int MapTargetToIndex(GLenum) const;
+ 
+   GLenum target_;
++  GLsizei moltskin_base_width_ = 0;
++  GLsizei moltskin_base_height_ = 0;
+ };
+ 
+ }  // namespace blink
 diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
 index 5d35a355c7..f228e1adaa 100644
 --- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc

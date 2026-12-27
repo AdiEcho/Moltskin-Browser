@@ -673,7 +673,7 @@ def warmup_batch_profiles(payload: dict[str, Any]):
 def _is_admin_request(request: Request) -> bool:
     auth_ctx = getattr(request.state, "auth", None)
     if auth_ctx is None:
-        return True
+        return False
     return bool(auth_ctx.is_master or "admin" in auth_ctx.scopes)
 
 

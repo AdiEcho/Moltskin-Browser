@@ -73,7 +73,9 @@ def _can_read_proxy_secrets(request: Request | None) -> bool:
     if request is None:
         return True
     auth = getattr(getattr(request, "state", None), "auth", None)
-    if auth is None or auth.is_master:
+    if auth is None:
+        return False
+    if auth.is_master:
         return True
     return bool({"admin", "browser-control", "vault"} & set(auth.scopes))
 

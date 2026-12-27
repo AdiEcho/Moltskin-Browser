@@ -49,7 +49,7 @@ index 256d2221ba..68ef186d0c 100644
      DidRequestPermission(
          std::move(callback),
 diff --git a/third_party/blink/renderer/core/css/css_font_selector.cc b/third_party/blink/renderer/core/css/css_font_selector.cc
-index d185bb02fe..200ecd65fc 100644
+index d185bb02fe..5b89f1a188 100644
 --- a/third_party/blink/renderer/core/css/css_font_selector.cc
 +++ b/third_party/blink/renderer/core/css/css_font_selector.cc
 @@ -41,6 +41,7 @@
@@ -60,27 +60,78 @@ index d185bb02fe..200ecd65fc 100644
  #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
  
  namespace blink {
-@@ -252,8 +253,78 @@ const FontData* CSSFontSelector::GetFontData(
+@@ -248,12 +249,169 @@ const FontData* CSSFontSelector::GetFontData(
+   // handed the generic font family name.
+   AtomicString settings_family_name =
+       FamilyNameFromSettings(request_description, font_family);
+-  if (settings_family_name.empty()) {
++  const bool is_system_ui_or_ui_generic =
++      family_name == font_family_names::kSystemUi ||
++      EqualIgnoringAsciiCase(family_name, "ui-sans-serif") ||
++      EqualIgnoringAsciiCase(family_name, "ui-serif") ||
++      EqualIgnoringAsciiCase(family_name, "ui-monospace") ||
++      EqualIgnoringAsciiCase(family_name, "ui-rounded");
++  const bool cross_os_system_ui =
++      IsMoltskinCrossOsFontProfile() && is_system_ui_or_ui_generic;
++  if (settings_family_name.empty() && !cross_os_system_ui) {
      return nullptr;
    }
  
 -  const SimpleFontData* font_data =
 -      FontCache::Get().GetFontData(request_description, settings_family_name);
 +  const SimpleFontData* font_data = nullptr;
-+  if (IsMoltskinFontFilterEnabled() &&
-+      (font_family.FamilyIsGeneric() ||
-+       family_name == font_family_names::kWebkitStandard)) {
-+    // Map generic CSS families to target-profile allowed families so cross-OS
-+    // hosts (e.g. macOS spoofing Windows where Helvetica/Menlo/Times are
-+    // filtered) never collapse serif/sans-serif/monospace onto Times.
++  const bool is_generic_or_system_ui =
++      font_family.FamilyIsGeneric() ||
++      family_name == font_family_names::kWebkitStandard ||
++      cross_os_system_ui;
++  if (IsMoltskinFontFilterEnabled() && is_generic_or_system_ui) {
++    // Map generic & system-ui CSS families exclusively to families present in
++    // each target profile's k*CoreAllowed allowlist (with cross-platform final
++    // fallbacks also inside that allowlist) so cross-OS hosts never fall back
++    // to host system fonts like .AppleSystemUIFont or Segoe UI (#129-3).
 +    const MoltskinFontProfile profile = GetMoltskinFontProfile();
++    const bool cross_os = IsMoltskinCrossOsFontProfile();
 +    const char* primary = nullptr;
 +    const char* secondary = nullptr;
-+    if (family_name == font_family_names::kSansSerif) {
-+      if (profile == MoltskinFontProfile::kMacos ||
-+          profile == MoltskinFontProfile::kIos) {
++    const char* tertiary = nullptr;
++    const bool is_system_ui =
++        family_name == font_family_names::kSystemUi ||
++        EqualIgnoringAsciiCase(family_name, "ui-sans-serif") ||
++        EqualIgnoringAsciiCase(family_name, "ui-rounded");
++    const bool is_ui_serif = EqualIgnoringAsciiCase(family_name, "ui-serif");
++    const bool is_ui_mono = EqualIgnoringAsciiCase(family_name, "ui-monospace");
++
++    if (is_system_ui && cross_os) {
++      if (profile == MoltskinFontProfile::kWindows) {
++        primary = "Segoe UI";
++        secondary = "Arial";
++      } else if (profile == MoltskinFontProfile::kMacos) {
 +        primary = "Helvetica";
 +        secondary = "Arial";
++      } else if (profile == MoltskinFontProfile::kIos) {
++        primary = "Helvetica Neue";
++        secondary = "Helvetica";
++        tertiary = "Arial";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "Ubuntu";
++        secondary = "Liberation Sans";
++        tertiary = "Arial";
++      } else if (profile == MoltskinFontProfile::kAndroid) {
++        primary = "Roboto";
++        secondary = "Arial";
++      }
++    } else if (family_name == font_family_names::kSansSerif) {
++      if (profile == MoltskinFontProfile::kMacos) {
++        primary = "Helvetica";
++        secondary = "Arial";
++      } else if (profile == MoltskinFontProfile::kIos) {
++        primary = "Helvetica Neue";
++        secondary = "Helvetica";
++        tertiary = "Arial";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "Liberation Sans";
++        secondary = "DejaVu Sans";
++        tertiary = "Arial";
 +      } else if (profile == MoltskinFontProfile::kAndroid) {
 +        primary = "Roboto";
 +        secondary = "Arial";
@@ -88,48 +139,89 @@ index d185bb02fe..200ecd65fc 100644
 +        primary = "Arial";
 +      }
 +    } else if (family_name == font_family_names::kSerif ||
-+               family_name == font_family_names::kWebkitStandard) {
-+      if (profile == MoltskinFontProfile::kMacos ||
-+          profile == MoltskinFontProfile::kIos) {
++               family_name == font_family_names::kWebkitStandard ||
++               (is_ui_serif && cross_os)) {
++      if (profile == MoltskinFontProfile::kMacos) {
 +        primary = "Times";
 +        secondary = "Times New Roman";
++      } else if (profile == MoltskinFontProfile::kIos) {
++        primary = "Times New Roman";
++        secondary = "Georgia";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "Liberation Serif";
++        secondary = "DejaVu Serif";
++        tertiary = "Times New Roman";
++      } else if (profile == MoltskinFontProfile::kAndroid) {
++        primary = "Noto Serif";
++        secondary = "Droid Serif";
++        tertiary = "Times New Roman";
 +      } else {
 +        primary = "Times New Roman";
 +      }
-+    } else if (family_name == font_family_names::kMonospace) {
++    } else if (family_name == font_family_names::kMonospace ||
++               (is_ui_mono && cross_os)) {
 +      if (profile == MoltskinFontProfile::kMacos ||
 +          profile == MoltskinFontProfile::kIos) {
 +        primary = "Menlo";
++        secondary = "Courier New";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "DejaVu Sans Mono";
++        secondary = "Liberation Mono";
++        tertiary = "Courier New";
++      } else if (profile == MoltskinFontProfile::kAndroid) {
++        primary = "Roboto Mono";
++        secondary = "Droid Sans Mono";
++        tertiary = "Courier New";
++      } else if (is_ui_mono) {
++        primary = "Consolas";
 +        secondary = "Courier New";
 +      } else {
 +        primary = "Courier New";
 +      }
 +    } else if (family_name == font_family_names::kCursive) {
-+      if (profile == MoltskinFontProfile::kMacos ||
-+          profile == MoltskinFontProfile::kIos) {
++      if (profile == MoltskinFontProfile::kMacos) {
 +        primary = "Apple Chancery";
 +        secondary = "Comic Sans MS";
++      } else if (profile == MoltskinFontProfile::kIos) {
++        primary = "Snell Roundhand";
++        secondary = "Marker Felt";
++        tertiary = "Arial";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "DejaVu Sans";
++        secondary = "Arial";
++      } else if (profile == MoltskinFontProfile::kAndroid) {
++        primary = "Dancing Script";
++        secondary = "Coming Soon";
++        tertiary = "Arial";
 +      } else {
 +        primary = "Comic Sans MS";
 +      }
 +    } else if (family_name == font_family_names::kFantasy) {
-+      if (profile == MoltskinFontProfile::kMacos ||
-+          profile == MoltskinFontProfile::kIos) {
++      if (profile == MoltskinFontProfile::kMacos) {
 +        primary = "Papyrus";
 +        secondary = "Impact";
++      } else if (profile == MoltskinFontProfile::kIos) {
++        primary = "Papyrus";
++        secondary = "Copperplate";
++        tertiary = "Georgia";
++      } else if (profile == MoltskinFontProfile::kLinux) {
++        primary = "DejaVu Serif";
++        secondary = "Georgia";
++      } else if (profile == MoltskinFontProfile::kAndroid) {
++        primary = "Roboto Slab";
++        secondary = "Roboto";
++        tertiary = "Arial";
 +      } else {
 +        primary = "Impact";
 +      }
 +    }
-+    if (primary) {
-+      font_data = FontCache::Get().GetFontData(request_description,
-+                                               AtomicString(primary));
-+      if (!font_data && secondary) {
++    for (const char* candidate : {primary, secondary, tertiary}) {
++      if (candidate && !font_data) {
 +        font_data = FontCache::Get().GetFontData(request_description,
-+                                                 AtomicString(secondary));
++                                                 AtomicString(candidate));
 +      }
 +    }
-+    if (!font_data) {
++    if (!font_data && !settings_family_name.empty()) {
 +      font_data = FontCache::Get().GetFontData(request_description,
 +                                               settings_family_name,
 +                                               AlternateFontName::kLastResort);
@@ -203,7 +295,7 @@ index 27ea09f19a..1bdb65a82c 100644
        count_blink_mac_system_font = true;
        family_name = font_family_names::kSystemUi;
 diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
-index 36cc5f5ab5..073a2827ff 100644
+index 36cc5f5ab5..0b72db094e 100644
 --- a/third_party/blink/renderer/platform/fonts/font_cache.cc
 +++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
 @@ -59,6 +59,7 @@
@@ -227,10 +319,49 @@ index 36cc5f5ab5..073a2827ff 100644
  }
  #endif
  
-@@ -159,6 +162,13 @@ const FontPlatformData* FontCache::GetFontPlatformData(
+@@ -159,6 +162,52 @@ const FontPlatformData* FontCache::GetFontPlatformData(
      AlternateFontName alternate_font_name) {
    TRACE_EVENT0("fonts", "FontCache::GetFontPlatformData");
  
++  if (IsMoltskinCrossOsFontProfile() &&
++      creation_params.CreationType() == FontFaceCreationType::kFamily &&
++      alternate_font_name != AlternateFontName::kLastResort &&
++      creation_params.Family() == font_family_names::kSystemUi) {
++    // Remap system-ui on cross-OS profiles (including OffscreenCanvas/Worker
++    // callers that bypass CSSFontSelector) to target-OS allowlisted families.
++    const MoltskinFontProfile profile = GetMoltskinFontProfile();
++    const char* candidates[3] = {nullptr, nullptr, nullptr};
++    if (profile == MoltskinFontProfile::kWindows) {
++      candidates[0] = "Segoe UI";
++      candidates[1] = "Arial";
++    } else if (profile == MoltskinFontProfile::kMacos) {
++      candidates[0] = "Helvetica";
++      candidates[1] = "Arial";
++    } else if (profile == MoltskinFontProfile::kIos) {
++      candidates[0] = "Helvetica Neue";
++      candidates[1] = "Helvetica";
++      candidates[2] = "Arial";
++    } else if (profile == MoltskinFontProfile::kLinux) {
++      candidates[0] = "Ubuntu";
++      candidates[1] = "Liberation Sans";
++      candidates[2] = "Arial";
++    } else if (profile == MoltskinFontProfile::kAndroid) {
++      candidates[0] = "Roboto";
++      candidates[1] = "Arial";
++    }
++    for (const char* name : candidates) {
++      if (!name) {
++        continue;
++      }
++      if (const FontPlatformData* mapped = GetFontPlatformData(
++              font_description, FontFaceCreationParams(AtomicString(name)),
++              alternate_font_name)) {
++        return mapped;
++      }
++    }
++    return nullptr;
++  }
++
 +  if (IsMoltskinFontFilterEnabled() &&
 +      creation_params.CreationType() == FontFaceCreationType::kFamily &&
 +      alternate_font_name != AlternateFontName::kLastResort &&
@@ -241,7 +372,7 @@ index 36cc5f5ab5..073a2827ff 100644
  #if !BUILDFLAG(IS_MAC)
    if (creation_params.CreationType() == FontFaceCreationType::kFamily &&
        creation_params.Family() == font_family_names::kSystemUi) {
-@@ -199,6 +209,9 @@ const SimpleFontData* FontCache::FontDataFromFontPlatformData(
+@@ -199,6 +248,9 @@ const SimpleFontData* FontCache::FontDataFromFontPlatformData(
  bool FontCache::IsPlatformFamilyMatchAvailable(
      const FontDescription& font_description,
      const AtomicString& family) {
@@ -275,10 +406,10 @@ index bfeaad7530..e27b45ae7a 100644
  const FontPlatformData* FontCache::CreateFontPlatformData(
 diff --git a/third_party/blink/renderer/platform/fonts/moltskin_font_filter.h b/third_party/blink/renderer/platform/fonts/moltskin_font_filter.h
 new file mode 100644
-index 0000000000..82aee8e81d
+index 0000000000..eb008129a7
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/fonts/moltskin_font_filter.h
-@@ -0,0 +1,1479 @@
+@@ -0,0 +1,1628 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -296,6 +427,7 @@ index 0000000000..82aee8e81d
 +#include "base/command_line.h"
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/string_util.h"
++#include "build/build_config.h"
 +#include "third_party/blink/public/common/moltskin_hardware.h"
 +#include "third_party/blink/public/common/moltskin_switches.h"
 +#include "third_party/blink/renderer/platform/font_family_names.h"
@@ -364,6 +496,24 @@ index 0000000000..82aee8e81d
 +
 +inline bool IsMoltskinFontFilterEnabled() {
 +  return GetMoltskinFontProfile() != MoltskinFontProfile::kDisabled;
++}
++
++inline bool IsMoltskinCrossOsFontProfile() {
++  const MoltskinFontProfile profile = GetMoltskinFontProfile();
++  if (profile == MoltskinFontProfile::kDisabled) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  return profile != MoltskinFontProfile::kWindows;
++#elif BUILDFLAG(IS_MAC)
++  return profile != MoltskinFontProfile::kMacos;
++#elif BUILDFLAG(IS_LINUX)
++  return profile != MoltskinFontProfile::kLinux;
++#elif BUILDFLAG(IS_ANDROID)
++  return profile != MoltskinFontProfile::kAndroid;
++#else
++  return true;
++#endif
 +}
 +
 +// Returns the stable per-profile 32-bit seed used to deterministically vary
@@ -1450,14 +1600,42 @@ index 0000000000..82aee8e81d
 +  return IsMoltskinOptionalPackageEnabled(seed, it->pkg);
 +}
 +
++inline std::string NormalizeMoltskinLocalizedUtf8(std::string_view utf8) {
++  std::string norm;
++  norm.reserve(utf8.size());
++  for (unsigned char c : utf8) {
++    if (c >= 'A' && c <= 'Z') {
++      norm.push_back(static_cast<char>(c - 'A' + 'a'));
++    } else {
++      norm.push_back(static_cast<char>(c));
++    }
++  }
++  return norm;
++}
++
 +inline bool IsMoltskinLocalizedAllowed(MoltskinFontProfile profile,
-+                                       std::string_view utf8,
++                                       std::string_view raw_utf8,
 +                                       uint32_t seed) {
++  const std::string norm_storage = NormalizeMoltskinLocalizedUtf8(raw_utf8);
++  std::string_view utf8 = norm_storage;
++  // Strip trailing Hiragino/CJK weight suffix (" w0".." w9", " w10") so
++  // localized names like "ヒラギノ角ゴシック W3" match their family entry.
++  if (utf8.size() > 4 && utf8.ends_with(" w10")) {
++    utf8 = utf8.substr(0, utf8.size() - 4);
++  } else if (utf8.size() > 3 && utf8[utf8.size() - 3] == ' ' &&
++             utf8[utf8.size() - 2] == 'w' && utf8[utf8.size() - 1] >= '0' &&
++             utf8[utf8.size() - 1] <= '9') {
++    utf8 = utf8.substr(0, utf8.size() - 3);
++  }
 +  if (profile == MoltskinFontProfile::kIos) {
 +    for (std::string_view fam : {
 +             std::string_view("苹方-简"),
 +             std::string_view("苹方-繁"),
 +             std::string_view("苹方-港"),
++             std::string_view("ヒラギノ角ゴシック"),
++             std::string_view("ヒラギノ丸ゴ pron"),
++             std::string_view("ヒラギノ明朝 pron"),
++             std::string_view("애플 sd 산돌고딕 neo"),
 +         }) {
 +      if (utf8 == fam) {
 +        return true;
@@ -1467,6 +1645,7 @@ index 0000000000..82aee8e81d
 +  }
 +  if (profile == MoltskinFontProfile::kMacos) {
 +    for (std::string_view fam : {
++             // Chinese (Simplified / Traditional / HK)
 +             std::string_view("苹方-简"),
 +             std::string_view("苹方-繁"),
 +             std::string_view("苹方-港"),
@@ -1477,12 +1656,28 @@ index 0000000000..82aee8e81d
 +             std::string_view("黑体-简"),
 +             std::string_view("黑体-繁"),
 +             std::string_view("冬青黑体简体中文"),
++             // Japanese stock macOS Hiragino families
++             std::string_view("ヒラギノ角ゴシック"),
++             std::string_view("ヒラギノ角ゴ pron"),
++             std::string_view("ヒラギノ角ゴ pro"),
++             std::string_view("ヒラギノ角ゴ stdn"),
++             std::string_view("ヒラギノ角ゴ std"),
++             std::string_view("ヒラギノ丸ゴ pron"),
++             std::string_view("ヒラギノ丸ゴ pro"),
++             std::string_view("ヒラギノ明朝 pron"),
++             std::string_view("ヒラギノ明朝 pro"),
++             std::string_view("ヒラギノ角ゴ簡体中文"),
++             // Korean stock macOS Apple families
++             std::string_view("애플 sd 산돌고딕 neo"),
++             std::string_view("애플고딕"),
++             std::string_view("애플명조"),
 +         }) {
 +      if (utf8 == fam) {
 +        return true;
 +      }
 +    }
 +    for (const MoltskinOptionalFont& opt : {
++             // Chinese optional packs
 +             MoltskinOptionalFont{"楷体-简", 4U},
 +             MoltskinOptionalFont{"楷体-繁", 4U},
 +             MoltskinOptionalFont{"兰亭黑-简", 5U},
@@ -1493,6 +1688,36 @@ index 0000000000..82aee8e81d
 +             MoltskinOptionalFont{"圆体-繁", 11U},
 +             MoltskinOptionalFont{"华文仿宋", 14U},
 +             MoltskinOptionalFont{"华文楷体", 15U},
++             // Japanese optional packs
++             MoltskinOptionalFont{"大阪", 17U},
++             MoltskinOptionalFont{"凸版文久ゴシック", 21U},
++             MoltskinOptionalFont{"凸版文久見出しゴシック", 21U},
++             MoltskinOptionalFont{"凸版文久明朝", 22U},
++             MoltskinOptionalFont{"凸版文久見出し明朝", 22U},
++             MoltskinOptionalFont{"筑紫a丸ゴシック", 23U},
++             MoltskinOptionalFont{"筑紫b丸ゴシック", 23U},
++             MoltskinOptionalFont{"游ゴシック体", 24U},
++             MoltskinOptionalFont{"游ゴシック", 24U},
++             MoltskinOptionalFont{"游明朝体", 25U},
++             MoltskinOptionalFont{"游明朝", 25U},
++             MoltskinOptionalFont{"游明朝体+36ポかな", 25U},
++             MoltskinOptionalFont{"游教科書体", 26U},
++             MoltskinOptionalFont{"游教科書体 横用", 26U},
++             MoltskinOptionalFont{"クレー", 27U},
++             MoltskinOptionalFont{"メイリオ", 56U},
++             MoltskinOptionalFont{"ｍｓ ゴシック", 56U},
++             MoltskinOptionalFont{"ｍｓ ｐゴシック", 56U},
++             MoltskinOptionalFont{"ｍｓ 明朝", 56U},
++             MoltskinOptionalFont{"ｍｓ ｐ明朝", 56U},
++             // Korean optional packs
++             MoltskinOptionalFont{"궁서체", 28U},
++             MoltskinOptionalFont{"헤드라인a", 28U},
++             MoltskinOptionalFont{"pc명조", 28U},
++             MoltskinOptionalFont{"필기체", 28U},
++             MoltskinOptionalFont{"나눔고딕", 29U},
++             MoltskinOptionalFont{"나눔명조", 29U},
++             MoltskinOptionalFont{"나눔손글씨 붓", 29U},
++             MoltskinOptionalFont{"나눔손글씨 펜", 29U},
 +         }) {
 +      if (utf8 == opt.name) {
 +        return IsMoltskinOptionalPackageEnabled(seed, opt.pkg);
@@ -1502,21 +1727,65 @@ index 0000000000..82aee8e81d
 +  }
 +  if (profile == MoltskinFontProfile::kWindows) {
 +    for (std::string_view fam : {
++             // Chinese stock Windows
 +             std::string_view("微软雅黑"),
 +             std::string_view("微软正黑体"),
++             std::string_view("微軟正黑體"),
 +             std::string_view("宋体"),
 +             std::string_view("新宋体"),
++             std::string_view("新細明體"),
++             std::string_view("細明體"),
++             // Japanese stock Windows
++             std::string_view("游ゴシック"),
++             std::string_view("游ゴシック ui"),
++             std::string_view("游ゴシック medium"),
++             std::string_view("游ゴシック light"),
++             std::string_view("ｍｓ ゴシック"),
++             std::string_view("ｍｓ ｐゴシック"),
++             std::string_view("ms ゴシック"),
++             std::string_view("ms pゴシック"),
++             // Korean stock Windows
++             std::string_view("맑은 고딕"),
 +         }) {
 +      if (utf8 == fam) {
 +        return true;
 +      }
 +    }
 +    for (const MoltskinOptionalFont& opt : {
++             // Chinese optional FOD packs
 +             MoltskinOptionalFont{"黑体", 101U},
 +             MoltskinOptionalFont{"仿宋", 102U},
 +             MoltskinOptionalFont{"楷体", 103U},
 +             MoltskinOptionalFont{"等线", 104U},
++             MoltskinOptionalFont{"標楷體", 107U},
 +             MoltskinOptionalFont{"幼圆", 169U},
++             // Japanese optional FOD packs
++             MoltskinOptionalFont{"メイリオ", 108U},
++             MoltskinOptionalFont{"メイリオ ui", 108U},
++             MoltskinOptionalFont{"ｍｓ 明朝", 109U},
++             MoltskinOptionalFont{"ｍｓ ｐ明朝", 109U},
++             MoltskinOptionalFont{"ms 明朝", 109U},
++             MoltskinOptionalFont{"ms p明朝", 109U},
++             MoltskinOptionalFont{"游明朝", 110U},
++             MoltskinOptionalFont{"biz udゴシック", 111U},
++             MoltskinOptionalFont{"biz udpゴシック", 111U},
++             MoltskinOptionalFont{"biz ud明朝", 111U},
++             MoltskinOptionalFont{"biz udp明朝", 111U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 n-r", 112U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 n-b", 112U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 nk-r", 112U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 nk-b", 112U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 np-r", 112U},
++             MoltskinOptionalFont{"ud デジタル 教科書体 np-b", 112U},
++             // Korean optional FOD packs
++             MoltskinOptionalFont{"바탕", 113U},
++             MoltskinOptionalFont{"바탕체", 113U},
++             MoltskinOptionalFont{"돋움", 114U},
++             MoltskinOptionalFont{"돋움체", 114U},
++             MoltskinOptionalFont{"굴림", 115U},
++             MoltskinOptionalFont{"굴림체", 115U},
++             MoltskinOptionalFont{"궁서", 116U},
++             MoltskinOptionalFont{"궁서체", 116U},
 +         }) {
 +      if (utf8 == opt.name) {
 +        return IsMoltskinOptionalPackageEnabled(seed, opt.pkg);
@@ -1690,28 +1959,39 @@ index 0000000000..82aee8e81d
 +  if (profile == MoltskinFontProfile::kDisabled) {
 +    return true;
 +  }
++  const bool cross_os = IsMoltskinCrossOsFontProfile();
 +  if (family == font_family_names::kSerif ||
 +      family == font_family_names::kSansSerif ||
 +      family == font_family_names::kMonospace ||
 +      family == font_family_names::kCursive ||
 +      family == font_family_names::kFantasy ||
-+      family == font_family_names::kSystemUi ||
 +      family == font_family_names::kWebkitStandard) {
++    return true;
++  }
++  // Only allow host-native system-ui / ui-* pass-through on same-OS profiles;
++  // cross-OS profiles remap them in CSSFontSelector::GetFontData to concrete
++  // target-OS allowlisted families so host system fonts never leak (#129-3).
++  if (!cross_os && family == font_family_names::kSystemUi) {
 +    return true;
 +  }
 +  const bool is_apple_profile =
 +      profile == MoltskinFontProfile::kMacos ||
 +      profile == MoltskinFontProfile::kIos;
-+  if (is_apple_profile &&
++  if (!cross_os && is_apple_profile &&
 +      (family == font_family_names::kBlinkMacSystemFont ||
 +       EqualIgnoringAsciiCase(family, "-apple-system"))) {
 +    return true;
 +  }
 +
-+  for (const char* generic_ui :
-+       {"emoji", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded"}) {
-+    if (EqualIgnoringAsciiCase(family, generic_ui)) {
-+      return true;
++  if (EqualIgnoringAsciiCase(family, "emoji")) {
++    return true;
++  }
++  if (!cross_os) {
++    for (const char* generic_ui :
++         {"ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded"}) {
++      if (EqualIgnoringAsciiCase(family, generic_ui)) {
++        return true;
++      }
 +    }
 +  }
 +

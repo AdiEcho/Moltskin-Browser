@@ -953,6 +953,138 @@ def _host_is_windows_11() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
+def _host_hardware_capacity() -> tuple[int, float] | None:
+    """Return ``(cpu_count, total_ram_gb)`` for the current host, or None if unavailable/disabled.
+
+    Skips implicit host-capping inside pytest (unless monkeypatched explicitly) or when
+    ``MOLTSKIN_IGNORE_HOST_HW_CAP=1`` is set.
+    """
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    if os.getenv("MOLTSKIN_IGNORE_HOST_HW_CAP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    cpu_count = int(os.cpu_count() or 0)
+    ram_gb = 0.0
+    try:
+        if host_platform.family == "linux":
+            # Respect cgroup v2/v1 CPU & memory quotas inside containers when tighter than host.
+            try:
+                for p in ("/sys/fs/cgroup/cpu.max",):
+                    if os.path.isfile(p):
+                        parts = open(p, encoding="ascii").read().strip().split()
+                        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0:
+                            q_cores = max(1, (int(parts[0]) + int(parts[1]) - 1) // int(parts[1]))
+                            if cpu_count <= 0 or q_cores < cpu_count:
+                                cpu_count = q_cores
+            except OSError:
+                pass
+            try:
+                with open("/proc/meminfo", encoding="ascii") as fh:
+                    for line in fh:
+                        if line.startswith("MemTotal:"):
+                            kb = int(line.split()[1])
+                            ram_gb = kb / (1024.0 * 1024.0)
+                            break
+            except (OSError, ValueError):
+                pass
+            try:
+                for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+                    if os.path.isfile(p):
+                        raw = open(p, encoding="ascii").read().strip()
+                        if raw.isdigit():
+                            lim_gb = int(raw) / (1024.0 ** 3)
+                            if 0.1 < lim_gb < (ram_gb or 1e9):
+                                ram_gb = lim_gb
+                        break
+            except (OSError, ValueError):
+                pass
+        elif host_platform.family == "macos":
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val = ctypes.c_uint64(0)
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            if libc.sysctlbyname(b"hw.memsize", ctypes.byref(val), ctypes.byref(size), None, 0) == 0 and val.value > 0:
+                ram_gb = val.value / (1024.0 ** 3)
+        elif host_platform.family == "windows":
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            kernel32 = getattr(ctypes, "windll", None)
+            if kernel32 is not None and hasattr(kernel32, "kernel32"):
+                st = _MemStatusEx()
+                st.dwLength = ctypes.sizeof(st)
+                if kernel32.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) and st.ullTotalPhys > 0:
+                    ram_gb = st.ullTotalPhys / (1024.0 ** 3)
+    except Exception:  # noqa: BLE001
+        pass
+    if cpu_count <= 0 and ram_gb <= 0.0:
+        return None
+    return cpu_count, round(ram_gb, 2)
+
+
+def _apply_low_spec_host_cap(
+    candidates: list[tuple[dict[str, Any], float]],
+) -> tuple[list[tuple[dict[str, Any], float]], bool]:
+    """Keep auto-sampled hardware within a realistic multiple of a low-spec host (Issue #138).
+
+    On normal hosts (>= 4 cores and > 4.5 GB RAM), returns candidates unchanged.
+    On constrained containers/VMs (e.g. 2 cores / 4 GB), prefers candidates whose
+    hardwareConcurrency <= max(4, host_cores * 2) (or the lowest spec-valid tier
+    available for that OS) and deviceMemory <= 4 when RAM <= 4.5 GB.
+    """
+    cap = _host_hardware_capacity()
+    if cap is None or not candidates:
+        return candidates, False
+    host_cores, host_ram_gb = cap
+    low_cpu = 0 < host_cores < 4
+    low_ram = 0.0 < host_ram_gb <= 4.5
+    if not low_cpu and not low_ram:
+        return candidates, False
+
+    filtered = candidates
+    capped = False
+    if low_cpu:
+        core_ceiling = max(4, host_cores * 2)
+        under_cap = [
+            item for item in filtered
+            if int(item[0].get("chromium_hardware_concurrency") or 0) <= core_ceiling
+        ]
+        if under_cap:
+            if len(under_cap) < len(filtered):
+                capped = True
+            filtered = under_cap
+        else:
+            # e.g. Apple Silicon minimum is 8 cores: pick the lowest valid tier rather than 16/18-core Max.
+            min_cores = min(int(item[0].get("chromium_hardware_concurrency") or 0) for item in filtered)
+            lowest = [
+                item for item in filtered
+                if int(item[0].get("chromium_hardware_concurrency") or 0) == min_cores
+            ]
+            if lowest and len(lowest) < len(filtered):
+                filtered = lowest
+                capped = True
+    if low_ram:
+        mem_cap = [
+            item for item in filtered
+            if int(item[0].get("chromium_device_memory") or 0) <= 4
+        ]
+        if mem_cap:
+            if len(mem_cap) < len(filtered):
+                capped = True
+            filtered = mem_cap
+    return filtered, capped
+
+
+@functools.lru_cache(maxsize=1)
 def _host_display_scale_factor() -> float | None:
     """Detect the primary physical monitor DPR on macOS/Windows so same-OS presets
     default to matching display scale (keeping desktop Chrome UI crisp at native 1x/2x)."""
@@ -1190,6 +1322,7 @@ def generate_chromium_preset(
     rng = random.Random(seed if seed is not None else int.from_bytes(os.urandom(8), "big"))
 
     candidates = enumerate_hardware_candidates(target_os)
+    candidates, host_hw_capped = _apply_low_spec_host_cap(candidates)
     if target_os == "windows" and _host_is_windows_11():
         win11_only = [
             item for item in candidates if not str(item[0].get("chromium_platform", "")).startswith("windows:10.")
@@ -1323,6 +1456,7 @@ def generate_chromium_preset(
         "hardware_pool_size": pool_size,
         "hardware_pool_exhausted": pool_exhausted,
         "hardware_collision": collision,
+        "host_hardware_capped": host_hw_capped,
         "noise_mode": norm_noise_mode,
         "chromium_platform": chosen_platform,
         "chromium_user_agent": ua,

@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_mcp = sub.add_parser("mcp", help="Run the Moltskin MCP server for Antigravity / Codex / Claude Code / Cursor")
     p_mcp.add_argument("--transport", default="stdio", choices=("stdio", "streamable-http", "sse"), help="MCP transport")
-    p_mcp.add_argument("--toolset", default="full", choices=("full", "core"), help="Expose 'core' (~32 tools) or 'full'")
+    p_mcp.add_argument("--toolset", default="safe", choices=("safe", "core", "full"), help="Expose 'safe' (least-privilege default), 'core', or 'full'")
     p_mcp.add_argument("--host", default="127.0.0.1", help="Host for streamable-http/sse transport")
     p_mcp.add_argument("--port", type=int, default=8766, help="Port for streamable-http/sse transport")
     p_mcp.add_argument("--auto-start", action="store_true", help="Auto-start local Moltskin daemon if stopped")

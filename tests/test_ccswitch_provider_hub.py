@@ -297,7 +297,11 @@ def test_smart_paste_parse_quick_import_and_batch_speedtest(api, monkeypatch):
     assert by_id[down]["last_test_ok"] is False
 
     # 6. Testing *unsaved* editor overrides must not overwrite the saved card telemetry
-    t = api.post("/api/v1/agent/test", json={"provider": down, "base_url": "https://relay.example.com/v1"})
+    # (Issue #142: cross-origin base_url overrides must supply api_key explicitly so stored keys are never sent elsewhere.)
+    t = api.post(
+        "/api/v1/agent/test",
+        json={"provider": down, "base_url": "https://relay.example.com/v1", "api_key": "sk-down-1234567890"},
+    )
     assert t.status_code == 200 and t.json()["data"]["telemetry_saved"] is False
     after = {p["id"]: p for p in api.get("/api/v1/agent/config").json()["data"]["providers"]}
     assert after[down]["last_test_ok"] is False

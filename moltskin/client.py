@@ -275,20 +275,22 @@ class MoltskinClient:
             body["startup_urls"] = startup_urls
         if auto_preset:
             preset = self.generate_chromium_preset(os_family=os_family)
-            for key in (
+            # Let server-side profile_defaults govern noise tier, WebRTC policy, local_fonts,
+            # and native same-OS User-Agent (only fill UA on cross-OS presets).
+            copy_keys = [
                 "chromium_platform",
-                "chromium_user_agent",
                 "chromium_webgl",
                 "chromium_screen",
                 "browser_window_size",
                 "chromium_hardware_concurrency",
                 "chromium_device_memory",
-                "chromium_canvas_noise",
-                "chromium_audio_noise",
                 "geolocation",
-                "webrtc_policy",
-            ):
-                body.setdefault(key, preset.get(key))
+            ]
+            if preset.get("cross_os"):
+                copy_keys.append("chromium_user_agent")
+            for key in copy_keys:
+                if key in preset:
+                    body.setdefault(key, preset.get(key))
         created = self._request("POST", "/profiles", json=body)
         if proxy_text and proxy_text.strip():
             res = self.assign_proxy(created["id"], mode="custom", text=proxy_text)

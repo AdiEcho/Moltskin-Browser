@@ -371,15 +371,45 @@ def test_issue_127_and_123_isolated_gateway_port_scan_shield_and_baked_profile_p
         ),
     )
 
-    req_batch = urllib.request.Request(
+    # Query-string ?tk= MUST be rejected on POST /batch (header auth only, Issue #150)
+    req_qs_only = urllib.request.Request(
         f"http://127.0.0.1:{gw_port}/api/v1/native-translate/batch?tk={prof_tk}",
+        data=json.dumps({"texts": ["Blocked query token"], "target_lang": "zh-CN"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc_qs:
+        opener.open(req_qs_only, timeout=5)
+    assert exc_qs.value.code == 401
+
+    # OPTIONS preflight succeeds cleanly with non-reflected wildcard CORS
+    req_opt = urllib.request.Request(
+        f"http://127.0.0.1:{gw_port}/api/v1/native-translate/batch",
+        headers={
+            "Origin": "https://example.com",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "X-Moltskin-Translate-Key, Content-Type",
+        },
+        method="OPTIONS",
+    )
+    with opener.open(req_opt, timeout=5) as resp_opt:
+        assert resp_opt.status == 204
+        assert resp_opt.headers.get("Access-Control-Allow-Origin") == "*"
+        assert "X-Moltskin-Translate-Key" in (resp_opt.headers.get("Access-Control-Allow-Headers") or "")
+
+    req_batch = urllib.request.Request(
+        f"http://127.0.0.1:{gw_port}/api/v1/native-translate/batch",
         data=json.dumps({"texts": ["Hello through proxy"], "target_lang": "zh-CN"}).encode("utf-8"),
-        headers={"Content-Type": "text/plain;charset=UTF-8", "Origin": "https://example.com"},
+        headers={
+            "Content-Type": "application/json;charset=UTF-8",
+            "X-Moltskin-Translate-Key": prof_tk,
+            "Origin": "https://example.com",
+        },
         method="POST",
     )
     with opener.open(req_batch, timeout=5) as resp_b:
         assert resp_b.status == 200
-        assert resp_b.headers.get("Access-Control-Allow-Origin") == "https://example.com"
+        assert resp_b.headers.get("Access-Control-Allow-Origin") == "*"
         body_b = json.loads(resp_b.read().decode("utf-8"))
     assert body_b["data"]["translations"] == ["译:Hello through proxy"]
     assert seen_proxies == ["socks5://u123:p123@198.51.100.123:1080"]

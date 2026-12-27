@@ -522,31 +522,49 @@ class UpdateManager:
         if ch["channel_isolated"]:
             raise ValueError(ch["message"])
         with self._lock:
-            if self._job["state"] in ("downloading", "verifying", "applying"):
+            if self._job["state"] in ("checking", "downloading", "verifying", "applying"):
                 return dict(self._job)
             check = self._last_check
+            # Claim the slot atomically under lock so concurrent callers cannot race and spawn
+            # two download threads writing the same `.part` file.
+            self._job.update(
+                state="checking" if not check else "downloading",
+                percent=0,
+                downloaded_bytes=0,
+                total_bytes=int((check or {}).get("asset_size") or 0),
+                target_version=str((check or {}).get("latest_version") or ""),
+                message="正在检查最新版本…" if not check else "正在连接下载服务器…",
+                error="",
+                saved_path="",
+                updated_at=time.time(),
+            )
 
-        if not check:
-            check = self.check_for_updates()
-        if not check.get("has_update"):
-            raise ValueError("当前已是最新版本，无需更新")
-        if not check.get("download_url") or not check.get("asset_name"):
-            raise ValueError("未找到适用于当前系统的安装包附件，请前往 GitHub Releases 手动下载")
-
-        self._set_job(
-            state="downloading",
-            percent=0,
-            downloaded_bytes=0,
-            total_bytes=int(check.get("asset_size") or 0),
-            target_version=str(check.get("latest_version") or ""),
-            message="正在连接下载服务器…",
-            error="",
-            saved_path="",
-        )
-        t = threading.Thread(target=self._run_download_and_apply, args=(dict(check),), daemon=True)
-        t.start()
-        with self._lock:
-            return dict(self._job)
+        try:
+            if not check:
+                check = self.check_for_updates()
+            if not check.get("has_update"):
+                raise ValueError("当前已是最新版本，无需更新")
+            if not check.get("download_url") or not check.get("asset_name"):
+                raise ValueError("未找到适用于当前系统的安装包附件，请前往 GitHub Releases 手动下载")
+            with self._lock:
+                self._job.update(
+                    state="downloading",
+                    percent=0,
+                    downloaded_bytes=0,
+                    total_bytes=int(check.get("asset_size") or 0),
+                    target_version=str(check.get("latest_version") or ""),
+                    message="正在连接下载服务器…",
+                    error="",
+                    saved_path="",
+                    updated_at=time.time(),
+                )
+                snapshot = dict(self._job)
+            t = threading.Thread(target=self._run_download_and_apply, args=(dict(check),), daemon=True)
+            t.start()
+            return snapshot
+        except Exception:
+            self._set_job(state="idle", message="", error="")
+            raise
 
     def _run_download_and_apply(self, info: dict[str, Any]) -> None:
         updates_dir = config.DATA_DIR / "updates"

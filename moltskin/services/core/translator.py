@@ -1125,12 +1125,15 @@ def render_native_element_js(
       if (!active || !items.length) return true;
       const ctrl = activeAbort;
       const texts = items.map((it) => it.text);
-      const url = endpoint + (apiKey ? ('?tk=' + encodeURIComponent(apiKey)) : '');
-      const resp = await fetch(url, {{
+      const reqHeaders = {{
+        'Content-Type': 'application/json;charset=UTF-8',
+      }};
+      if (apiKey) {{
+        reqHeaders['X-Moltskin-Translate-Key'] = apiKey;
+      }}
+      const resp = await fetch(endpoint, {{
         method: 'POST',
-        headers: {{
-          'Content-Type': 'text/plain;charset=UTF-8',
-        }},
+        headers: reqHeaders,
         body: JSON.stringify({{
           texts,
           source_lang: currentSrc,
@@ -1368,8 +1371,10 @@ class _TranslateGatewayHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", corp)
         if cors_origin:
-            self.send_header("Access-Control-Allow-Origin", cors_origin)
-            self.send_header("Vary", "Origin")
+            # Never reflect arbitrary Origin headers: emit non-credentialed wildcard CORS only.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Moltskin-Translate-Key")
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -1384,6 +1389,22 @@ class _TranslateGatewayHandler(BaseHTTPRequestHandler):
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, raw, corp=corp, cors_origin=cors_origin)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        parts = urlsplit(self.path)
+        if parts.path != "/api/v1/native-translate/batch":
+            self._send_bytes(404, b"", content_type="text/plain; charset=utf-8")
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Moltskin-Translate-Key")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         parts = urlsplit(self.path)
@@ -1434,8 +1455,8 @@ class _TranslateGatewayHandler(BaseHTTPRequestHandler):
             self._send_bytes(404, b"", content_type="text/plain; charset=utf-8")
             return
 
-        qs = parse_qs(parts.query, keep_blank_values=False)
-        tr_key = self.headers.get("x-moltskin-translate-key", "") or (qs.get("tk") or [""])[0]
+        # Require custom header token on POST /batch (never accept ?tk= in URL query string).
+        tr_key = self.headers.get("x-moltskin-translate-key", "").strip()
         ok_tok, token_pid = parse_translate_token(tr_key)
         if not ok_tok:
             self._send_json(401, {"error": {"code": "UNAUTHORIZED", "message": "无效的翻译访问令牌"}})

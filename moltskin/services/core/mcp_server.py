@@ -639,17 +639,20 @@ def create_profile(
         body["startup_urls"] = startup_urls
     if auto_preset:
         preset = _request("POST", "/chromium/fingerprint-preset", json={"os_family": os_family})
-        for key in (
+        # Follow global profile_defaults for WebRTC policy, local_fonts, noise tier, and native
+        # same-OS User-Agent (only populate explicit UA for cross-OS presets).
+        copy_keys = [
             "chromium_platform",
-            "chromium_user_agent",
             "chromium_webgl",
             "chromium_screen",
             "browser_window_size",
             "chromium_hardware_concurrency",
             "chromium_device_memory",
             "geolocation",
-            "webrtc_policy",
-        ):
+        ]
+        if preset.get("cross_os"):
+            copy_keys.append("chromium_user_agent")
+        for key in copy_keys:
             if key in preset:
                 body[key] = preset[key]
     created = _request("POST", "/profiles", json=body)

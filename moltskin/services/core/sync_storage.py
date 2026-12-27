@@ -107,8 +107,8 @@ def _validate_http_url(url: str, label: str) -> str:
 
 
 def _safe_xml_parse(raw: bytes, context_label: str) -> ET.Element:
-    head = raw[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
+    upper = raw.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
         raise SyncStorageError(f"{context_label} 包含不安全的 XML 实体声明，已拒绝解析")
     try:
         return ET.fromstring(raw)
@@ -237,12 +237,32 @@ class LocalFolderStorage(SyncStorageBackend):
         cur = self.root
         for part in Path(rel).parts:
             cur = cur / part
-            if cur.is_symlink():
-                raise SyncStorageError("同步目录内存在符号链接，已拒绝访问以防路径穿越")
-        target = raw_target.resolve()
+            try:
+                if cur.is_symlink():
+                    raise SyncStorageError("同步目录内存在符号链接，已拒绝访问以防路径穿越")
+            except PermissionError:
+                # Windows can transiently return ACCESS_DENIED on a leaf undergoing os.replace().
+                if os.name != "nt":
+                    raise
+        try:
+            target = raw_target.resolve()
+        except OSError:
+            if os.name != "nt":
+                raise
+            target = raw_target
         try:
             target.relative_to(self.root)
         except ValueError as exc:
+            # On Windows runners, Path.resolve() on a transiently absent/replacing leaf
+            # can retain an 8.3 short-path prefix while self.root is expanded. Re-verify
+            # parent containment + non-symlink leaf before rejecting.
+            if os.name == "nt":
+                parent_resolved = raw_target.parent.resolve()
+                try:
+                    parent_resolved.relative_to(self.root)
+                except ValueError:
+                    raise SyncStorageError("目标路径超出同步目录边界") from exc
+                return parent_resolved / raw_target.name
             raise SyncStorageError("目标路径超出同步目录边界") from exc
         return target
 
@@ -262,7 +282,14 @@ class LocalFolderStorage(SyncStorageBackend):
             path.parent.mkdir(parents=True, exist_ok=True)
             with tmp.open("xb") as f:
                 f.write(data)
-            os.replace(tmp, path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
         except OSError as exc:
             if not isinstance(exc, FileExistsError):
                 with suppress(OSError):
@@ -515,6 +542,7 @@ class WebDAVStorage(_ConditionalHTTPStorage):
         self._client = httpx.Client(
             auth=self.auth,
             timeout=timeout,
+            headers={"Accept-Encoding": "identity"},
             trust_env=_use_http_environment(self.base_url),
             follow_redirects=True,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=6),
@@ -872,6 +900,7 @@ class S3SigV4Storage(_ConditionalHTTPStorage):
             raise SyncStorageError("请填写 Access Key ID 与 Secret Access Key")
         self._client = httpx.Client(
             timeout=timeout,
+            headers={"Accept-Encoding": "identity"},
             trust_env=_use_http_environment(self.endpoint),
             follow_redirects=True,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=6),

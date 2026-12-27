@@ -1545,22 +1545,22 @@ def _build_starter_fingerprint_bundle(
     )
     if exclude_signatures is not None and (sig := preset.get("hardware_signature")):
         exclude_signatures[sig] = exclude_signatures.get(sig, 0) + 1
+    raw_defs: Any = None
+    if conn is not None:
+        row = conn.execute("SELECT value FROM settings WHERE key='profile_defaults'").fetchone()
+        if row:
+            try:
+                raw_defs = json.loads(row["value"])
+            except Exception:
+                raw_defs = None
+    else:
+        raw_defs = get_setting("profile_defaults", config.DEFAULTS["profile_defaults"])
+    defs = raw_defs if isinstance(raw_defs, dict) else config.DEFAULTS["profile_defaults"]
     # AI Web windows always use Zero-Noise Pure Native mode; other starter windows follow global profile_defaults
     if mod_key == "ai_web":
         canvas_noise = 0
         audio_noise = 0
     else:
-        raw_defs: Any = None
-        if conn is not None:
-            row = conn.execute("SELECT value FROM settings WHERE key='profile_defaults'").fetchone()
-            if row:
-                try:
-                    raw_defs = json.loads(row["value"])
-                except Exception:
-                    raw_defs = None
-        else:
-            raw_defs = get_setting("profile_defaults", config.DEFAULTS["profile_defaults"])
-        defs = raw_defs if isinstance(raw_defs, dict) else config.DEFAULTS["profile_defaults"]
         canvas_noise = int(bool(defs.get("chromium_canvas_noise", False)))
         audio_noise = int(bool(defs.get("chromium_audio_noise", False)))
     lang = preset["browser_language"]
@@ -1572,20 +1572,28 @@ def _build_starter_fingerprint_bundle(
         else:
             lang = "en-US"
             tz = "America/Los_Angeles"
+    eff_local_fonts = str(defs.get("local_fonts") or "restricted")
+    if eff_local_fonts not in ("standard", "restricted"):
+        eff_local_fonts = "restricted"
+    eff_webrtc = str(defs.get("webrtc_policy") or "standard")
+    if eff_webrtc not in ("standard", "proxy", "disabled"):
+        eff_webrtc = "standard"
+    eff_ua = str(preset.get("chromium_user_agent") or "") if preset.get("cross_os") else ""
     return {
         "chromium_platform": preset["chromium_platform"],
-        "chromium_user_agent": preset["chromium_user_agent"],
+        "chromium_user_agent": eff_ua,
         "chromium_webgl": preset["chromium_webgl"],
         "chromium_screen": preset["chromium_screen"],
         "browser_window_size": preset["browser_window_size"],
         "browser_language": lang,
         "browser_timezone": tz,
         "locale_auto": 1,
+        "local_fonts": eff_local_fonts,
         "chromium_hardware_concurrency": int(preset["chromium_hardware_concurrency"]),
         "chromium_device_memory": int(preset["chromium_device_memory"]),
         "chromium_canvas_noise": canvas_noise,
         "chromium_audio_noise": audio_noise,
-        "webrtc_policy": "proxy",
+        "webrtc_policy": eff_webrtc,
         "geolocation": "auto",
     }
 
@@ -1634,10 +1642,10 @@ def ensure_default_collect_window(conn: sqlite3.Connection, *, force: bool = Fal
               startup_page, startup_urls, social_platform,
               chromium_platform, chromium_user_agent, chromium_webgl,
               chromium_screen, browser_window_size, browser_language, browser_timezone, locale_auto,
-              chromium_hardware_concurrency, chromium_device_memory,
+              local_fonts, chromium_hardware_concurrency, chromium_device_memory,
               chromium_canvas_noise, chromium_audio_noise, webrtc_policy, geolocation,
               user_data_dir, status, created_at, updated_at
-            ) VALUES (?, ?, NULL, NULL, ?, ?, 'native', 'chromium', 'blank', '[]', '', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+            ) VALUES (?, ?, NULL, NULL, ?, ?, 'native', 'chromium', 'blank', '[]', '', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
             """,
             (
                 pid,
@@ -1651,6 +1659,7 @@ def ensure_default_collect_window(conn: sqlite3.Connection, *, force: bool = Fal
                 fp["browser_window_size"],
                 fp["browser_language"],
                 fp["browser_timezone"],
+                fp["local_fonts"],
                 fp["chromium_hardware_concurrency"],
                 fp["chromium_device_memory"],
                 fp["chromium_canvas_noise"],
@@ -1751,7 +1760,7 @@ def ensure_default_email_window(conn: sqlite3.Connection, *, force: bool = False
               account_username, account_password, totp_secret,
               chromium_platform, chromium_user_agent, chromium_webgl,
               chromium_screen, browser_window_size, browser_language, browser_timezone, locale_auto,
-              chromium_hardware_concurrency, chromium_device_memory,
+              local_fonts, chromium_hardware_concurrency, chromium_device_memory,
               chromium_canvas_noise, chromium_audio_noise, webrtc_policy, geolocation,
               sort_order, user_data_dir, status, created_at, updated_at
             ) VALUES (
@@ -1760,7 +1769,7 @@ def ensure_default_email_window(conn: sqlite3.Connection, *, force: bool = False
               '', '', '',
               ?, ?, ?,
               ?, ?, ?, ?, 1,
-              ?, ?,
+              ?, ?, ?,
               ?, ?, ?, ?,
               ?, ?, 'ready', ?, ?
             )
@@ -1778,6 +1787,7 @@ def ensure_default_email_window(conn: sqlite3.Connection, *, force: bool = False
                 fp["browser_window_size"],
                 fp["browser_language"],
                 fp["browser_timezone"],
+                fp["local_fonts"],
                 fp["chromium_hardware_concurrency"],
                 fp["chromium_device_memory"],
                 fp["chromium_canvas_noise"],
@@ -1869,11 +1879,11 @@ def ensure_default_module_presets(conn: sqlite3.Connection, *, force: bool = Fal
                   startup_page, startup_urls, social_platform,
                   chromium_platform, chromium_user_agent, chromium_webgl,
                   chromium_screen, browser_window_size, browser_language, browser_timezone, locale_auto,
-                  chromium_hardware_concurrency, chromium_device_memory,
+                  local_fonts, chromium_hardware_concurrency, chromium_device_memory,
                   chromium_canvas_noise, chromium_audio_noise, webrtc_policy, geolocation,
                   store_guard_enabled, sort_order,
                   user_data_dir, status, created_at, updated_at
-                ) VALUES (?, ?, NULL, NULL, ?, ?, 'native', 'chromium', 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+                ) VALUES (?, ?, NULL, NULL, ?, ?, 'native', 'chromium', 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
                 """,
                 (
                     pid,
@@ -1889,6 +1899,7 @@ def ensure_default_module_presets(conn: sqlite3.Connection, *, force: bool = Fal
                     fp["browser_window_size"],
                     fp["browser_language"],
                     fp["browser_timezone"],
+                    fp["local_fonts"],
                     fp["chromium_hardware_concurrency"],
                     fp["chromium_device_memory"],
                     fp["chromium_canvas_noise"],
@@ -2020,10 +2031,10 @@ def ensure_default_social_profiles(conn: sqlite3.Connection, *, force: bool = Fa
               startup_page, startup_urls, social_platform,
               chromium_platform, chromium_user_agent, chromium_webgl,
               chromium_screen, browser_window_size, browser_language, browser_timezone, locale_auto,
-              chromium_hardware_concurrency, chromium_device_memory,
+              local_fonts, chromium_hardware_concurrency, chromium_device_memory,
               chromium_canvas_noise, chromium_audio_noise, webrtc_policy, geolocation,
               user_data_dir, status, created_at, updated_at
-            ) VALUES (?, ?, ?, NULL, ?, ?, 'native', 'chromium', 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
+            ) VALUES (?, ?, ?, NULL, ?, ?, 'native', 'chromium', 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)
             """,
             (
                 pid,
@@ -2040,6 +2051,7 @@ def ensure_default_social_profiles(conn: sqlite3.Connection, *, force: bool = Fa
                 fp["browser_window_size"],
                 fp["browser_language"],
                 fp["browser_timezone"],
+                fp["local_fonts"],
                 fp["chromium_hardware_concurrency"],
                 fp["chromium_device_memory"],
                 fp["chromium_canvas_noise"],

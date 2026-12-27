@@ -51,11 +51,27 @@ def get_native_translate_element_js(request: Request):
     )
 
 
+@router.options("/api/v1/native-translate/batch")
+def options_native_translate_batch():
+    """Handle CORS preflight for header-authenticated native Translate batch requests."""
+    return Response(
+        status_code=204,
+        headers={
+            "Cache-Control": "no-store",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Moltskin-Translate-Key",
+            "Access-Control-Max-Age": "600",
+        },
+    )
+
+
 @router.post("/api/v1/native-translate/batch")
 async def translate_native_batch(request: Request):
     """Batch-translate page text segments for Chromium's native Translate Isolated World.
 
-    Accepts both `application/json` and CORS-simple `text/plain;charset=UTF-8` JSON bodies,
+    Requires `X-Moltskin-Translate-Key` header (never URL query `?tk=`) or authenticated session,
     and routes outbound network requests strictly through the requesting profile's bound proxy.
     """
     _require_native_translate_enabled()
@@ -67,7 +83,7 @@ async def translate_native_batch(request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(422, detail={"code": "INVALID_JSON", "message": "请求体必须为对象"})
 
-    tr_key = request.headers.get("x-moltskin-translate-key", "") or request.query_params.get("tk", "")
+    tr_key = request.headers.get("x-moltskin-translate-key", "").strip()
     auth_ctx = getattr(request.state, "auth", None)
     token_pid = ""
     if tr_key:
@@ -102,9 +118,11 @@ async def translate_native_batch(request: Request):
             strict_proxy=strict_px,
         )
         origin = request.headers.get("origin", "")
-        headers = {"Vary": "Origin", "Cross-Origin-Resource-Policy": "cross-origin"}
+        headers = {"Cross-Origin-Resource-Policy": "cross-origin"}
         if origin:
-            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Origin"] = "*"
+            headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+            headers["Access-Control-Allow-Headers"] = "Content-Type, X-Moltskin-Translate-Key"
         return JSONResponse(content={"data": result}, headers=headers)
     except RuntimeError as exc:
         raise HTTPException(502, detail={"code": "TRANSLATE_FAILED", "message": str(exc)}) from exc

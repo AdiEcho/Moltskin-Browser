@@ -744,8 +744,11 @@ def _existing_encrypted_data_source() -> str | None:
                         continue
                     try:
                         with snap.open("r", encoding="utf-8", errors="ignore") as fh:
-                            head = fh.read(len(PREFIX) + 4).strip()
-                        if is_encrypted(head):
+                            head = fh.read(len(PREFIX) + 12).strip()
+                        if (
+                            head.startswith(PREFIX + "gAAAAA")
+                            and snap.stat().st_size >= len(PREFIX) + 96
+                        ):
                             return "portable-cookies"
                     except OSError:
                         continue
@@ -1061,8 +1064,20 @@ def _fernet() -> Fernet:
         raise ValueError("代理密钥无效") from exc
 
 
+def _looks_like_fernet_token(raw_token: str) -> bool:
+    """Distinguish genuine Fernet ciphertexts from plaintext passwords starting with ``enc:v1:``."""
+    if not raw_token or len(raw_token) < 76:
+        return False
+    try:
+        decoded = base64.urlsafe_b64decode(raw_token.encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return False
+    # Fernet format: 1B version (0x80) + 8B timestamp + 16B IV + >=16B AES block + 32B HMAC = >=73 bytes.
+    return len(decoded) >= 73 and decoded[0] == 0x80
+
+
 def is_encrypted(value: str | None) -> bool:
-    return isinstance(value, str) and value.startswith(PREFIX)
+    return isinstance(value, str) and value.startswith(PREFIX) and _looks_like_fernet_token(value[len(PREFIX):])
 
 
 def encrypt(value: str | None, key: bytes | None = None) -> str | None:

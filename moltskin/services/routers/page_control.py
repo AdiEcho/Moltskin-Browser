@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
@@ -39,8 +40,10 @@ def _enforce_navigation_url_policy(request: Request | None, url: str) -> None:
     raw = (url or "").strip()
     if not raw or raw.lower() == "about:blank":
         return
-    auth = getattr(getattr(request, "state", None), "auth", None) if request is not None else None
-    if auth is None or auth.is_master or "admin" in auth.scopes or "evaluate" in auth.scopes:
+    if request is None:
+        return
+    auth = getattr(getattr(request, "state", None), "auth", None)
+    if auth is not None and (auth.is_master or "admin" in auth.scopes or "evaluate" in auth.scopes):
         return
     parsed = urlparse(raw)
     scheme = (parsed.scheme or "").lower()
@@ -52,6 +55,52 @@ def _enforce_navigation_url_policy(request: Request | None, url: str) -> None:
                 "message": f"受限 token 不允许导航到 {scheme}:// 协议（仅允许 http/https/about:blank）",
             },
         )
+
+
+def _is_trusted_upload_caller(request: Request | None) -> bool:
+    """Only master/admin non-external-AI callers may attach arbitrary local filesystem paths."""
+    if request is None:
+        return False
+    from ..core import security
+
+    auth = getattr(getattr(request, "state", None), "auth", None)
+    if auth is None:
+        return False
+    agent_hdr = request.headers.get("x-moltskin-agent", "").strip()
+    if security.is_external_ai_caller(auth, agent_hdr):
+        return False
+    return bool(auth.is_master or "admin" in auth.scopes)
+
+
+def _allowed_scoped_upload_roots() -> list[Path]:
+    roots: list[Path] = []
+    try:
+        roots.append(social_ops.media_dir().resolve())
+    except OSError:
+        pass
+    raw_extra = os.environ.get("MOLTSKIN_UPLOAD_ALLOW_DIRS", "").strip()
+    if raw_extra:
+        for entry in raw_extra.split(os.pathsep):
+            clean = entry.strip()
+            if not clean:
+                continue
+            try:
+                p = Path(clean).expanduser().resolve()
+                if p.is_dir():
+                    roots.append(p)
+            except OSError:
+                continue
+    return roots
+
+
+def _path_within_roots(candidate: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        try:
+            candidate.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _payload_input_mode(body: dict[str, Any] | None) -> str:
@@ -247,11 +296,12 @@ async def fill_profile_page(profile_id: str, payload: dict[str, Any]):
 
 
 @router.post("/api/v1/profiles/{profile_id}/pages/upload")
-async def upload_profile_page_files(profile_id: str, payload: dict[str, Any]):
-    directory = await _running_chromium_dir_async(profile_id)
+async def upload_profile_page_files(profile_id: str, request: Request, payload: dict[str, Any]):
     raw_files = payload.get("files") or payload.get("file_paths") or []
     if isinstance(raw_files, str):
         raw_files = [raw_files]
+    trusted_caller = _is_trusted_upload_caller(request)
+    allowed_roots = [] if trusted_caller else _allowed_scoped_upload_roots()
     resolved_files: list[str] = []
     for item in raw_files:
         s = str(item or "").strip()
@@ -260,7 +310,27 @@ async def upload_profile_page_files(profile_id: str, payload: dict[str, Any]):
         if s.startswith("/api/v1/social-ops/media/"):
             resolved_files.extend(social_ops.resolve_media_local_paths([s]))
         else:
+            if not trusted_caller:
+                try:
+                    cand = Path(s).expanduser().resolve()
+                except OSError as exc:
+                    raise HTTPException(
+                        403,
+                        detail={
+                            "code": "UPLOAD_PATH_DENIED",
+                            "message": "受限 token / 外部 AI 禁止挂载任意本机文件路径，请改用素材库路径（/api/v1/social-ops/media/...）或配置 MOLTSKIN_UPLOAD_ALLOW_DIRS 白名单目录",
+                        },
+                    ) from exc
+                if not _path_within_roots(cand, allowed_roots):
+                    raise HTTPException(
+                        403,
+                        detail={
+                            "code": "UPLOAD_PATH_DENIED",
+                            "message": "受限 token / 外部 AI 禁止挂载任意本机文件路径，请改用素材库路径（/api/v1/social-ops/media/...）或配置 MOLTSKIN_UPLOAD_ALLOW_DIRS 白名单目录",
+                        },
+                    )
             resolved_files.append(s)
+    directory = await _running_chromium_dir_async(profile_id)
     tid = str(payload.get("target_id") or "")
     try:
         async with _tab_slot(profile_id, tid):

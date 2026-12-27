@@ -246,6 +246,11 @@ def _load_or_create_fingerprint(
             seed=effective_seed,
             exclude_signatures=eff_exclude or None,
         )
+        # Same-OS standalone profiles keep native kernel UA (avoiding hardcoded drift) and
+        # match desktop restricted local-font defaults.
+        if not fp.get("cross_os"):
+            fp["chromium_user_agent"] = ""
+        fp.setdefault("local_fonts", "restricted")
         fp["canvas_noise_seed"] = _deterministic_u32(str(effective_seed), "canvas")
         fp["client_rects_noise_seed"] = _deterministic_u32(str(effective_seed), "rects")
         fp["audio_noise_seed"] = _deterministic_u32(str(effective_seed), "audio")
@@ -409,11 +414,13 @@ def launch_browser(
 
         args, version = chromium.prepare_launch(
             profile_dir,
-            local_fonts="restricted" if fp.get("local_fonts") == "restricted" else "standard",
+            local_fonts="standard" if fp.get("local_fonts") == "standard" else "restricted",
             headless=headless,
             proxy_server=proxy_server or None,
             chromium_version=build.version,
-            chromium_user_agent=str(fp.get("chromium_user_agent") or ""),
+            chromium_user_agent=(
+                str(fp.get("chromium_user_agent") or "") if fp.get("cross_os") else ""
+            ),
             block_images=block_images,
             open_dashboard=False,
             media_capture="standard",

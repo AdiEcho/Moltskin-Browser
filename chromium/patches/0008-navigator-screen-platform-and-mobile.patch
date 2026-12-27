@@ -205,7 +205,7 @@ index 7fd53ebba0..9a97ffe122 100644
  }
  
 diff --git a/third_party/blink/renderer/core/css/media_values.cc b/third_party/blink/renderer/core/css/media_values.cc
-index 8d4c98859d..bb0a848293 100644
+index 8d4c98859d..33d7d8c2f2 100644
 --- a/third_party/blink/renderer/core/css/media_values.cc
 +++ b/third_party/blink/renderer/core/css/media_values.cc
 @@ -18,6 +18,7 @@
@@ -248,7 +248,17 @@ index 8d4c98859d..bb0a848293 100644
    const display::ScreenInfo& screen_info =
        frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
    int device_height = screen_info.rect.height();
-@@ -208,6 +227,10 @@ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+@@ -199,6 +218,9 @@ float MediaValues::CalculateDevicePixelRatio(LocalFrame* frame) {
+ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  if (GetMoltskinScreenMetrics()) {
++    return false;
++  }
+   return frame->GetPage()
+       ->GetChromeClient()
+       .GetScreenInfo(*frame)
+@@ -208,6 +230,10 @@ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
  int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
    DCHECK(frame);
    DCHECK(frame->GetPage());
@@ -259,6 +269,19 @@ index 8d4c98859d..bb0a848293 100644
    const display::ScreenInfo& screen_info =
        frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
    if (screen_info.is_monochrome) {
+@@ -389,6 +415,12 @@ ColorSpaceGamut MediaValues::CalculateColorGamut(LocalFrame* frame) {
+       frame->GetPage()->GetMediaFeatureOverrides();
+   std::optional<ColorSpaceGamut> override_value =
+       overrides ? overrides->GetColorGamut() : std::nullopt;
++  if (!override_value && GetMoltskinScreenMetrics()) {
++    display::ScreenInfo screen_info =
++        frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
++    ApplyMoltskinScreenMetrics(&screen_info);
++    return color_space_utilities::GetColorSpaceGamut(screen_info);
++  }
+   return override_value.value_or(color_space_utilities::GetColorSpaceGamut(
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame)));
+ }
 diff --git a/third_party/blink/renderer/core/events/navigator_events.cc b/third_party/blink/renderer/core/events/navigator_events.cc
 index a57561775c..7bd9169a63 100644
 --- a/third_party/blink/renderer/core/events/navigator_events.cc
@@ -333,7 +356,7 @@ index 83f427c5ec..8217ef188f 100644
  }
  
 diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
-index 89ce52fd86..b1384a03b0 100644
+index 89ce52fd86..45e0d95544 100644
 --- a/third_party/blink/renderer/core/frame/local_dom_window.cc
 +++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
 @@ -26,6 +26,11 @@
@@ -415,6 +438,52 @@ index 89ce52fd86..b1384a03b0 100644
  }
  
  int LocalDOMWindow::screenX() const {
+@@ -1818,6 +1854,20 @@ int LocalDOMWindow::screenX() const {
+     screenX = static_cast<int>(lroundf(
+         screenX * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++        platform && platform->is_mobile()) {
++      return 0;
++    }
++    const int avail_w =
++        metrics->avail_width ? metrics->avail_width : metrics->width;
++    const int root_w = chrome_client.RootWindowRect(*frame).width();
++    const int max_x = std::max(0, avail_w - std::min(avail_w, root_w));
++    if (screenX < 0 || screenX > max_x) {
++      screenX = std::clamp(screenX, 0, max_x);
++    }
++  }
+   return screenX;
+ }
+ 
+@@ -1843,6 +1893,24 @@ int LocalDOMWindow::screenY() const {
+     screenY = static_cast<int>(lroundf(
+         screenY * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++        platform && platform->is_mobile()) {
++      return 0;
++    }
++    display::ScreenInfo spoofed = chrome_client.GetScreenInfo(*frame);
++    ApplyMoltskinScreenMetrics(&spoofed);
++    const int min_y = spoofed.available_rect.y();
++    const int avail_bottom = spoofed.available_rect.bottom();
++    const int root_h = chrome_client.RootWindowRect(*frame).height();
++    const int max_y =
++        std::max(min_y, avail_bottom - std::min(spoofed.available_rect.height(),
++                                                root_h));
++    if (screenY < min_y || screenY > max_y) {
++      screenY = std::clamp(screenY, min_y, max_y);
++    }
++  }
+   return screenY;
+ }
+ 
 diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
 index 9804aa2011..b48c700779 100644
 --- a/third_party/blink/renderer/core/frame/local_frame.cc
@@ -448,10 +517,10 @@ index 9804aa2011..b48c700779 100644
    return ratio;
 diff --git a/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h b/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h
 new file mode 100644
-index 0000000000..d9ab55cad4
+index 0000000000..9927c942e2
 --- /dev/null
 +++ b/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,161 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -471,6 +540,9 @@ index 0000000000..d9ab55cad4
 +#include "build/build_config.h"
 +#include "third_party/blink/public/common/moltskin_switches.h"
 +#include "ui/display/screen_info.h"
++#include "ui/display/screen_infos.h"
++#include "ui/gfx/color_space.h"
++#include "ui/gfx/display_color_spaces.h"
 +#include "ui/gfx/geometry/rect.h"
 +
 +namespace blink {
@@ -543,28 +615,33 @@ index 0000000000..d9ab55cad4
 +      metrics->avail_width ? metrics->avail_width : metrics->width;
 +  const int avail_h =
 +      metrics->avail_height ? metrics->avail_height : metrics->height;
-+  int avail_top = 0;
-+  if (avail_h < metrics->height) {
-+    bool is_macos_profile = false;
-+    if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
-+      const std::string platform =
-+          base::ToLowerASCII(cmd->GetSwitchValueASCII(switches::kMoltskinPlatform));
-+      if (!platform.empty()) {
-+        is_macos_profile = platform.rfind("macos", 0) == 0;
-+      } else {
++  bool is_macos_profile = false;
++  bool is_ios_profile = false;
++  bool is_mobile_profile = false;
++  if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
++    const std::string platform =
++        base::ToLowerASCII(cmd->GetSwitchValueASCII(switches::kMoltskinPlatform));
++    if (!platform.empty()) {
++      is_macos_profile = platform.rfind("macos", 0) == 0;
++      is_ios_profile = platform.rfind("ios", 0) == 0;
++      is_mobile_profile =
++          is_ios_profile || platform.rfind("android", 0) == 0;
++    } else {
 +#if BUILDFLAG(IS_MAC)
-+        is_macos_profile = true;
++      is_macos_profile = true;
++#elif BUILDFLAG(IS_ANDROID)
++      is_mobile_profile = true;
 +#endif
-+      }
 +    }
-+    if (is_macos_profile) {
-+      const bool is_notched_macbook =
-+          (metrics->width == 1512 && metrics->height == 982) ||
-+          (metrics->width == 1728 && metrics->height == 1117) ||
-+          (metrics->width == 1800 && metrics->height == 1169);
-+      const int menu_bar_height = is_notched_macbook ? 37 : 25;
-+      avail_top = std::min(menu_bar_height, metrics->height - avail_h);
-+    }
++  }
++  int avail_top = 0;
++  if (avail_h < metrics->height && is_macos_profile) {
++    const bool is_notched_macbook =
++        (metrics->width == 1512 && metrics->height == 982) ||
++        (metrics->width == 1728 && metrics->height == 1117) ||
++        (metrics->width == 1800 && metrics->height == 1169);
++    const int menu_bar_height = is_notched_macbook ? 37 : 25;
++    avail_top = std::min(menu_bar_height, metrics->height - avail_h);
 +  }
 +  screen_info->rect = gfx::Rect(0, 0, metrics->width, metrics->height);
 +  screen_info->available_rect = gfx::Rect(0, avail_top, avail_w, avail_h);
@@ -572,11 +649,34 @@ index 0000000000..d9ab55cad4
 +  screen_info->depth_per_component = 8;
 +  screen_info->is_monochrome = false;
 +  screen_info->device_scale_factor = metrics->device_scale_factor;
-+  if (metrics->height > metrics->width) {
-+    screen_info->orientation_type =
-+        display::mojom::ScreenOrientation::kPortraitPrimary;
-+    screen_info->orientation_angle = 0;
++  // Normalize multi-monitor & panel hardware metadata so window.screen.isExtended
++  // and window.getScreenDetails() (ScreenDetailed) never expose host monitors,
++  // monitor model labels, or host HDR/XDR color primaries (Issue #122).
++  screen_info->is_primary = true;
++  screen_info->is_extended = false;
++  screen_info->is_internal = is_macos_profile || is_mobile_profile;
++  screen_info->label.clear();
++  screen_info->display_color_spaces = gfx::DisplayColorSpaces(
++      (is_macos_profile || is_ios_profile)
++          ? gfx::ColorSpace::CreateDisplayP3D65()
++          : gfx::ColorSpace::CreateSRGB());
++  screen_info->orientation_type =
++      metrics->height > metrics->width
++          ? display::mojom::ScreenOrientation::kPortraitPrimary
++          : display::mojom::ScreenOrientation::kLandscapePrimary;
++  screen_info->orientation_angle = 0;
++}
++
++inline display::ScreenInfos ApplyMoltskinScreenInfos(
++    const display::ScreenInfos& raw_infos) {
++  if (!GetMoltskinScreenMetrics() || raw_infos.screen_infos.empty()) {
++    return raw_infos;
 +  }
++  display::ScreenInfo primary = raw_infos.current();
++  ApplyMoltskinScreenMetrics(&primary);
++  display::ScreenInfos single(primary);
++  single.system_cursor_size = raw_infos.system_cursor_size;
++  return single;
 +}
 +
 +}  // namespace blink
@@ -984,8 +1084,37 @@ index ef1c723ac2..95169a50fe 100644
    StorageEstimate* estimate = StorageEstimate::Create();
    estimate->setUsage(usage_in_bytes);
    estimate->setQuota(quota_in_bytes);
+diff --git a/third_party/blink/renderer/modules/screen_details/screen_details.cc b/third_party/blink/renderer/modules/screen_details/screen_details.cc
+index cce3fa3395..d7cc01aac2 100644
+--- a/third_party/blink/renderer/modules/screen_details/screen_details.cc
++++ b/third_party/blink/renderer/modules/screen_details/screen_details.cc
+@@ -9,6 +9,7 @@
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/modules/event_target_modules.h"
+ #include "third_party/blink/renderer/modules/screen_details/screen_detailed.h"
+@@ -65,8 +66,15 @@ void ScreenDetails::UpdateScreenInfos(LocalDOMWindow* window,
+ }
+ 
+ void ScreenDetails::UpdateScreenInfosImpl(LocalDOMWindow* window,
+-                                          const display::ScreenInfos& new_infos,
++                                          const display::ScreenInfos& raw_infos,
+                                           bool dispatch_events) {
++  // Collapse multi-monitor host setups to the single spoofed virtual screen
++  // whenever --moltskin-screen-metrics is active so window.getScreenDetails()
++  // stays 100% consistent with window.screen (Issue #122).
++  const display::ScreenInfos effective_infos =
++      GetMoltskinScreenMetrics() ? ApplyMoltskinScreenInfos(raw_infos)
++                                 : raw_infos;
++  const display::ScreenInfos& new_infos = effective_infos;
+   // Expect that all updates contain a non-zero set of screens.
+   DCHECK(!new_infos.screen_infos.empty());
+ 
 diff --git a/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc b/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
-index fce1a975e3..0f02f5f0b0 100644
+index fce1a975e3..20aaa16f1a 100644
 --- a/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
 +++ b/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
 @@ -4,6 +4,8 @@
@@ -997,16 +1126,24 @@ index fce1a975e3..0f02f5f0b0 100644
  #include <memory>
  
  #include "base/memory/raw_ptr_exclusion.h"
-@@ -88,6 +90,12 @@ ExecutionContext* ScreenOrientation::GetExecutionContext() const {
+@@ -88,10 +90,20 @@ ExecutionContext* ScreenOrientation::GetExecutionContext() const {
  }
  
  V8OrientationType ScreenOrientation::type() const {
 +  if (const std::optional<MoltskinScreenMetrics> metrics =
 +          GetMoltskinScreenMetrics()) {
-+    if (metrics->height > metrics->width) {
-+      return V8OrientationType(V8OrientationType::Enum::kPortraitPrimary);
-+    }
++    return V8OrientationType(
++        metrics->height > metrics->width
++            ? V8OrientationType::Enum::kPortraitPrimary
++            : V8OrientationType::Enum::kLandscapePrimary);
 +  }
    return V8OrientationType(OrientationTypeToV8Enum(type_));
+ }
+ 
+ uint16_t ScreenOrientation::angle() const {
++  if (GetMoltskinScreenMetrics()) {
++    return 0;
++  }
+   return angle_;
  }
  

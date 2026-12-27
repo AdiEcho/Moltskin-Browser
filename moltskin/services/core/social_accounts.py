@@ -12,21 +12,43 @@ import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+import weakref
 
 from . import cdp
 
+
+class _ProfileRLock:
+    """Weak-referenceable RLock wrapper guaranteeing per-profile exclusion at any scale."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._lock.release()
+
+
 _AUTOFILL_MAP_LOCK = threading.Lock()
-_AUTOFILL_LOCKS: dict[str, threading.RLock] = {}
+_AUTOFILL_LOCKS: weakref.WeakValueDictionary[str, _ProfileRLock] = weakref.WeakValueDictionary()
 
 
-def _profile_autofill_lock(profile_dir: str) -> threading.RLock:
+def _profile_autofill_lock(profile_dir: str) -> _ProfileRLock:
+    """Return a shared per-profile reentrant lock that stays alive while referenced by any thread."""
     key = str(Path(profile_dir).resolve())
     with _AUTOFILL_MAP_LOCK:
         lock = _AUTOFILL_LOCKS.get(key)
         if lock is None:
-            if len(_AUTOFILL_LOCKS) > 512:
-                _AUTOFILL_LOCKS.clear()
-            lock = threading.RLock()
+            lock = _ProfileRLock()
             _AUTOFILL_LOCKS[key] = lock
         return lock
 

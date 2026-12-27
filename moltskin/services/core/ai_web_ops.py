@@ -194,12 +194,17 @@ def _build_hardened_bundle(
             lang = "en-US"
             tz = "America/Los_Angeles"
 
+    from . import profile_defaults
+
+    defs = profile_defaults.get_profile_defaults()
     use_noise = 1 if fp_mode == "isolated_persona" else 0
     preset["browser_language"] = lang
     preset["browser_timezone"] = tz
+    preset["chromium_user_agent"] = str(preset.get("chromium_user_agent") or "") if preset.get("cross_os") else ""
     preset["chromium_canvas_noise"] = use_noise
     preset["chromium_audio_noise"] = use_noise
-    preset["webrtc_policy"] = "proxy"
+    preset["local_fonts"] = str(defs.get("local_fonts") or "restricted")
+    preset["webrtc_policy"] = "proxy" if proxy_id else str(defs.get("webrtc_policy") or "standard")
     preset["geolocation"] = "auto"
     preset["locale_auto"] = 1
     return preset, px_exit_ip
@@ -344,10 +349,10 @@ def _audit_row(
         issues.append("WebRTC 未锁代理（存在真实/局域网 IP 泄露风险）")
 
     raw_plat = str(r["chromium_platform"] or "")
-    raw_ua = str(r["chromium_user_agent"] or "")
     host_family = chromium_presets.resolve_os_family("auto")
     cross_os = bool(raw_plat and not raw_plat.startswith(host_family))
-    persona_ok = bool(raw_plat and raw_ua and not cross_os)
+    # Same-OS profiles intentionally keep chromium_user_agent empty so Chromium emits its native UA.
+    persona_ok = bool(raw_plat and not cross_os)
     if persona_ok:
         score += 25
     elif cross_os:
@@ -623,8 +628,9 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                   browser_language = ?,
                   browser_timezone = ?,
                   locale_auto = 1,
+                  local_fonts = ?,
                   geolocation = 'auto',
-                  webrtc_policy = 'proxy',
+                  webrtc_policy = ?,
                   chromium_hardware_concurrency = ?,
                   chromium_device_memory = ?,
                   chromium_canvas_noise = ?,
@@ -642,6 +648,8 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                     preset["browser_window_size"],
                     preset["browser_language"],
                     preset["browser_timezone"],
+                    preset["local_fonts"],
+                    preset["webrtc_policy"],
                     preset["chromium_hardware_concurrency"],
                     preset["chromium_device_memory"],
                     preset["chromium_canvas_noise"],
@@ -673,7 +681,7 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                   chromium_platform, chromium_user_agent, chromium_webgl,
                   chromium_screen, browser_window_size,
                   browser_language, browser_timezone, locale_auto,
-                  geolocation, webrtc_policy,
+                  local_fonts, geolocation, webrtc_policy,
                   chromium_hardware_concurrency, chromium_device_memory,
                   chromium_canvas_noise, chromium_audio_noise,
                   startup_page, startup_urls, social_platform,
@@ -684,7 +692,7 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                   ?, ?, ?,
                   ?, ?,
                   ?, ?, 1,
-                  'auto', 'proxy',
+                  ?, 'auto', ?,
                   ?, ?,
                   ?, ?,
                   'custom', ?, ?,
@@ -698,7 +706,7 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                     gid,
                     proxy_id,
                     json.dumps([cat["label"], "防封稳态", mode_tag], ensure_ascii=False),
-                    f"{cat['label']} 防封稳定环境（WebRTC 锁代理 · 同宿主真机画像）",
+                    f"{cat['label']} 防封稳定环境（同宿主真机画像）",
                     preset["chromium_platform"],
                     preset["chromium_user_agent"],
                     preset["chromium_webgl"],
@@ -706,6 +714,8 @@ def create_stable_window(payload: dict[str, Any]) -> dict[str, Any]:
                     preset["browser_window_size"],
                     preset["browser_language"],
                     preset["browser_timezone"],
+                    preset["local_fonts"],
+                    preset["webrtc_policy"],
                     preset["chromium_hardware_concurrency"],
                     preset["chromium_device_memory"],
                     preset["chromium_canvas_noise"],
@@ -1884,7 +1894,7 @@ def import_ai_environments(payload: dict[str, Any]) -> dict[str, Any]:
                             c_lang,
                             c_tz,
                             1 if bool(env.get("locale_auto", True)) else 0,
-                            str(env.get("local_fonts") if env.get("local_fonts") in ("standard", "restricted") else "standard"),
+                            str(env.get("local_fonts") if env.get("local_fonts") in ("standard", "restricted") else "restricted"),
                             str(env.get("media_capture") if env.get("media_capture") in ("standard", "blocked") else "standard"),
                             c_geo,
                             env.get("geolocation_latitude"),

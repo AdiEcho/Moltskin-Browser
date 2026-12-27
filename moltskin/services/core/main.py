@@ -253,9 +253,15 @@ async def auth_middleware(request: Request, call_next):
         is_sms_webhook = sms_otp.verify_webhook_secret_value(wh_key)
 
     is_native_translate = False
-    if path in ("/api/v1/native-translate/element.js", "/api/v1/native-translate/batch"):
+    if path == "/api/v1/native-translate/element.js":
         tr_key = request.headers.get("x-moltskin-translate-key", "") or request.query_params.get("tk", "")
         is_native_translate = translator.verify_translate_token(tr_key)
+    elif path == "/api/v1/native-translate/batch":
+        if request.method == "OPTIONS":
+            is_native_translate = True
+        else:
+            tr_key = request.headers.get("x-moltskin-translate-key", "").strip()
+            is_native_translate = translator.verify_translate_token(tr_key)
     elif path == "/translate_a/l":
         is_native_translate = translator.verify_translate_token(request.query_params.get("key", ""))
 

@@ -36,6 +36,23 @@ def _host_platform_family() -> str:
     return host_platform.family
 
 
+def _linux_has_gpu_render_node() -> bool:
+    """Return True when a Linux host exposes a DRM or NVIDIA GPU device node."""
+    try:
+        dri = Path("/dev/dri")
+        if dri.is_dir() and any(dri.glob("renderD*")):
+            return True
+    except OSError:
+        pass
+    try:
+        dev = Path("/dev")
+        if any(dev.glob("nvidia[0-9]*")):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _platform_family(chromium_platform: str) -> str:
     if chromium_platform:
         return chromium_platform.split(":", 1)[0]
@@ -190,6 +207,7 @@ def prepare_launch(profile_dir: Path, local_fonts: str, headless: bool, *,
                    widevine_cdm_path: str = "",
                    speech_factory_only: bool = False,
                    quit_on_last_window_close: bool = True,
+                   keep_background_active: bool = False,
                    show_bookmark_bar: bool = True,
                    native_translate_enabled: bool = False,
                    native_translate_target_lang: str = "zh-CN",
@@ -292,7 +310,7 @@ def prepare_launch(profile_dir: Path, local_fonts: str, headless: bool, *,
         # profiles does not keep every background renderer pinned at 60fps / foreground QoS.
         # Live Viewport capture (`Emulation.setFocusEmulationEnabled` + `Page.startScreencast`)
         # elevates Chromium's per-tab CapturerCount on demand only for actively viewed windows.
-        if os.environ.get("MOLTSKIN_KEEP_BACKGROUND_ACTIVE", "").strip() in ("1", "true", "yes"):
+        if keep_background_active or os.environ.get("MOLTSKIN_KEEP_BACKGROUND_ACTIVE", "").strip().lower() in ("1", "true", "yes"):
             args.extend(["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
         if (
             _host_platform_family() == "macos"
@@ -302,8 +320,17 @@ def prepare_launch(profile_dir: Path, local_fonts: str, headless: bool, *,
             args.append("--" + QUIT_ON_LAST_WINDOW_CLOSE_CAPABILITY)
     if _host_platform_family() == "linux":
         args.append("--password-store=basic")
+        forced_disable_gpu = False
         if not headless and Path("/sys/module/nouveau").is_dir() and not os.environ.get("MOLTSKIN_LINUX_FORCE_GPU"):
             args.append("--disable-gpu")
+            forced_disable_gpu = True
+        disable_swiftshader = os.environ.get("MOLTSKIN_DISABLE_SWIFTSHADER", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        if not disable_swiftshader and (forced_disable_gpu or not _linux_has_gpu_render_node()):
+            # Prevent headless/CI Linux hosts without /dev/dri/renderD* from blocklisting
+            # WebGL1/2 to null (Issue #135) while keeping 0005 GPU spoofing active.
+            args.append("--enable-unsafe-swiftshader")
     has_rich_badge = PROFILE_BADGE_CAPABILITY in capabilities
     if dock_badge and not headless and DOCK_BADGE_CAPABILITY in capabilities:
         clean_badge = re.sub(r"[\r\n\t\x00]+", " ", str(dock_badge)).strip()[:24]
@@ -381,14 +408,21 @@ def prepare_launch(profile_dir: Path, local_fonts: str, headless: bool, *,
     eff_cores = 0 if hardware_reporting == "limited" else hardware_concurrency
     eff_mem = 0 if hardware_reporting == "limited" else device_memory
     if HARDWARE_PROFILE_CAPABILITY in capabilities and hardware_reporting != "limited":
+        from . import chromium_presets as _cp
+
+        host_cap = _cp._host_hardware_capacity()
         if not eff_cores:
             chip_label = chromium_webgl.partition("|")[0] if chromium_webgl else ""
             if chip_label in _APPLE_SILICON_DEFAULT_CORES:
                 eff_cores = _APPLE_SILICON_DEFAULT_CORES[chip_label]
             elif cross_os or target_family in ("android", "ios"):
                 eff_cores = 6 if target_family == "ios" else 8
+                if host_cap is not None and 0 < host_cap[0] < 4:
+                    eff_cores = min(eff_cores, max(4, host_cap[0] * 2))
         if not eff_mem and (cross_os or target_family in ("android", "ios")):
             eff_mem = 4 if target_family == "ios" else 8
+            if host_cap is not None and 0.0 < host_cap[1] <= 4.5:
+                eff_mem = min(eff_mem, 4)
     if eff_cores:
         args.append(f"--moltskin-hardware-concurrency={eff_cores}")
     if eff_mem:

@@ -558,6 +558,7 @@ def get_settings():
     }
     data.setdefault("background_resident", True)
     data.setdefault("quit_on_last_window_close", True)
+    data.setdefault("keep_background_windows_active", False)
     data.setdefault("direct_ip_probe_enabled", True)
     data.setdefault("proxy_external_intel_enabled", False)
     data.setdefault("ai_block_external_secret_routes", True)
@@ -680,6 +681,7 @@ def put_settings(payload: dict[str, Any]):
         if key in allowed:
             if key in (
                 "quit_on_last_window_close",
+                "keep_background_windows_active",
                 "direct_ip_probe_enabled",
                 "proxy_external_intel_enabled",
                 "ai_block_external_secret_routes",

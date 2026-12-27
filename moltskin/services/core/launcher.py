@@ -826,6 +826,7 @@ def _launch_impl(
         "port_scan_protection": True, "port_scan_allowlist": "",
         "widevine_cdm_mode": "off", "widevine_cdm_path": "",
         "quit_on_last_window_close": True,
+        "keep_background_windows_active": False,
         "proxy_relay_mode": "auto",
     })
     headless = temporary_headless or config.FORCE_HEADLESS or bool(profile["headless"]) or bool(launch_settings["headless"])
@@ -1098,6 +1099,7 @@ def _launch_impl(
             widevine_cdm_path=str(launch_settings["widevine_cdm_path"] or ""),
             speech_factory_only=bool(profile["chromium_speech_factory_only"]) if "chromium_speech_factory_only" in profile.keys() else False,
             quit_on_last_window_close=bool(launch_settings["quit_on_last_window_close"]),
+            keep_background_active=bool(launch_settings["keep_background_windows_active"]),
             show_bookmark_bar=bool(profile_defaults.get_profile_defaults().get("show_bookmark_bar", True)),
             native_translate_enabled=native_tr_on,
             native_translate_target_lang=native_tr_lang,

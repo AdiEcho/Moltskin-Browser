@@ -12,6 +12,8 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -56,6 +58,7 @@ _PROFILE_ID_KEYS = frozenset({
     "browser_id",
     "browserId",
     "browserIds",
+    "user_id",
 })
 _GENERIC_ID_ACL_PREFIXES = (
     "/api/v1/profiles/batch",
@@ -71,6 +74,36 @@ _GLOBAL_ROUTES_DENIED_FOR_PROFILE_ACL = frozenset({
     ("POST", "/api/v1/agent/chat"),
     ("POST", "/api/v1/agent/confirm"),
 })
+# Global resource prefixes where a profile-scoped token MUST NEVER execute mutations
+# without explicitly referencing whitelisted profile IDs (Issue #147).
+# (Record-ID plugin routes such as /api/v1/ext/*, /api/v1/social-ops/*, /api/v1/scraper-ops/*,
+# /api/v1/ecommerce-ops/*, /api/v1/ai-web/* and /api/v1/profiles/daily-check/* resolve record
+# ownership in SQLite and enforce `enforce_plugin_profile_acl` / `require_bound_profile_acl`.)
+_GLOBAL_MUTATION_PREFIXES_DENIED_FOR_PROFILE_ACL = (
+    "/api/v1/proxies",
+    "/api/v1/groups",
+    "/api/v1/schedules",
+    "/api/v1/memory-pool",
+    "/api/v1/agent",
+    "/api/v1/extensions",
+    "/api/v1/tags",
+    "/api/v1/bookmarks",
+    "/api/v1/webhooks",
+    "/api/v1/settings",
+    "/api/v1/translate",
+    "/api/v1/sync",
+    "/api/v1/backup",
+    "/api/v1/kernels",
+    "/api/v1/system",
+    "/api/v1/auth",
+    "/api/v1/security",
+    "/api/v1/agent-skills",
+    "/api/v1/profiles/clear-cache",
+    "/api/v1/profiles/reorder",
+    "/api/v1/profiles/batch",
+    "/api/v1/profiles/batch-async",
+    "/api/v1/profiles/batch-proxy",
+)
 
 
 @dataclass(frozen=True)
@@ -105,7 +138,26 @@ def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+_API_TOKENS_INIT_LOCK = threading.Lock()
+_API_TOKENS_TABLE_READY: set[tuple[str, int, int]] = set()
+_LAST_USED_TOUCH_LOCK = threading.Lock()
+_LAST_USED_TOUCH: dict[str, float] = {}
+_LAST_USED_TOUCH_INTERVAL_S = 60.0
+
+
+def _db_identity_key() -> tuple[str, int, int]:
+    try:
+        st = config.DB_PATH.stat()
+        return (str(config.DB_PATH.resolve()), int(st.st_dev), int(st.st_ino))
+    except OSError:
+        return (str(config.DB_PATH), 0, 0)
+
+
 def ensure_api_tokens_table(conn) -> None:
+    db_key = _db_identity_key()
+    with _API_TOKENS_INIT_LOCK:
+        if db_key[1] != 0 and db_key in _API_TOKENS_TABLE_READY:
+            return
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS api_tokens (
@@ -122,6 +174,10 @@ def ensure_api_tokens_table(conn) -> None:
         )
         """
     )
+    db_key = _db_identity_key()
+    if db_key[1] != 0:
+        with _API_TOKENS_INIT_LOCK:
+            _API_TOKENS_TABLE_READY.add(db_key)
 
 
 def create_scoped_token(
@@ -280,59 +336,77 @@ def redact_sensitive_text(text: str) -> tuple[str, int]:
     return out, total
 
 
+_SNAPSHOT_SKIP_REDACT_KEYS = frozenset({"target_id", "ref", "tag", "type", "role"})
+
+
+def _redact_snapshot_value(value: Any, *, key: str = "", depth: int = 0) -> tuple[Any, int]:
+    if depth > 12 or value is None:
+        return value, 0
+    if isinstance(value, str):
+        if key in _SNAPSHOT_SKIP_REDACT_KEYS or not value:
+            return value, 0
+        return redact_sensitive_text(value)
+    if isinstance(value, list):
+        total = 0
+        new_list: list[Any] = []
+        for item in value:
+            redacted_item, n = _redact_snapshot_value(item, depth=depth + 1)
+            new_list.append(redacted_item)
+            total += n
+        return new_list, total
+    if isinstance(value, dict):
+        total = 0
+        out: dict[str, Any] = {}
+        is_password_el = str(value.get("type") or "").lower() == "password"
+        for k, v in value.items():
+            ks = str(k)
+            if is_password_el and ks == "value":
+                if v not in (None, "", "***"):
+                    out[k] = "***"
+                    total += 1
+                else:
+                    out[k] = v
+                continue
+            redacted_v, n = _redact_snapshot_value(v, key=ks, depth=depth + 1)
+            out[k] = redacted_v
+            total += n
+        return out, total
+    return value, 0
+
+
 def redact_snapshot_payload(snap: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Return a copy of a page snapshot with password inputs masked and secret tokens redacted."""
+    """Return a copy of a page snapshot with password inputs masked and secret tokens recursively redacted."""
     if not isinstance(snap, dict):
         return snap, 0
-    total = 0
-    out = dict(snap)
-    if isinstance(out.get("text"), str):
-        redacted_text, n = redact_sensitive_text(out["text"])
-        out["text"] = redacted_text
-        total += n
-    if isinstance(out.get("title"), str):
-        redacted_title, n = redact_sensitive_text(out["title"])
-        out["title"] = redacted_title
-        total += n
-    elements = out.get("elements")
-    if isinstance(elements, list):
-        new_els: list[Any] = []
-        for el in elements:
-            if not isinstance(el, dict):
-                new_els.append(el)
-                continue
-            item = dict(el)
-            if str(item.get("type") or "").lower() == "password":
-                if item.get("value") not in (None, "", "***"):
-                    item["value"] = "***"
-                    total += 1
-            elif isinstance(item.get("value"), str) and item["value"]:
-                redacted_val, n = redact_sensitive_text(item["value"])
-                item["value"] = redacted_val
-                total += n
-            if isinstance(item.get("label"), str) and item["label"]:
-                redacted_lbl, n = redact_sensitive_text(item["label"])
-                item["label"] = redacted_lbl
-                total += n
-            new_els.append(item)
-        out["elements"] = new_els
-    if total > 0:
+    out, total = _redact_snapshot_value(snap)
+    if isinstance(out, dict) and total > 0:
         out["secrets_redacted"] = total
     return out, total
+
+
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    clean = prefix.rstrip("/")
+    return path == clean or path.startswith(clean + "/")
 
 
 def is_external_secret_route(method: str, path: str) -> bool:
     """Identify high-sensitivity plaintext reveal, export, backup, key-rotation, and token-admin routes."""
     m = (method or "GET").upper()
-    if m == "POST" and path.startswith("/api/v1/vault/") and path.endswith("/reveal"):
+    if m == "POST" and _path_matches_prefix(path, "/api/v1/vault") and path.endswith("/reveal"):
         return True
-    if m == "GET" and path.startswith("/api/v1/profiles/") and path.endswith("/cookies/export"):
+    if m == "GET" and _path_matches_prefix(path, "/api/v1/profiles") and path.endswith("/cookies/export"):
         return True
     if path in ("/api/v1/backup", "/api/v1/backup/restore"):
         return True
     if path in ("/api/v1/security/rotate-key", "/api/v1/security/reset-key"):
         return True
-    if path.startswith("/api/v1/auth/tokens") and m in ("POST", "DELETE"):
+    if _path_matches_prefix(path, "/api/v1/auth/tokens") and m in ("POST", "DELETE"):
+        return True
+    if _path_matches_prefix(path, "/api/v1/agent-skills") and m in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    if _path_matches_prefix(path, "/api/v1/agent/providers") and m != "GET":
+        return True
+    if path in ("/api/v1/agent/test", "/api/v1/agent/fetch-models"):
         return True
     if path == "/api/v1/settings" and m in ("PUT", "PATCH"):
         return True
@@ -452,10 +526,19 @@ def resolve_bearer_token(auth_header: str) -> tuple[AuthContext | None, str | No
             exp = _parse_iso(row["expires_at"])
             if exp and exp <= _utc_now():
                 return None, "TOKEN_EXPIRED"
-            conn.execute(
-                "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
-                (_utc_iso(), row["id"]),
-            )
+            tok_id = str(row["id"])
+            now_mono = time.monotonic()
+            should_touch = False
+            with _LAST_USED_TOUCH_LOCK:
+                last_t = _LAST_USED_TOUCH.get(tok_id, 0.0)
+                if now_mono - last_t >= _LAST_USED_TOUCH_INTERVAL_S:
+                    _LAST_USED_TOUCH[tok_id] = now_mono
+                    should_touch = True
+            if should_touch:
+                conn.execute(
+                    "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
+                    (_utc_iso(), tok_id),
+                )
     except Exception:  # noqa: BLE001
         return None, "UNAUTHORIZED"
 
@@ -473,10 +556,18 @@ def required_scope_for_request(method: str, path: str) -> str:
     m = (method or "GET").upper()
     is_read = m in ("GET", "HEAD")
 
-    # 1. Token management, critical system lifecycle & arbitrary local filesystem reads -> admin only
+    # 1. Token management, agent-skills/MCP installation, provider secrets, critical system lifecycle & arbitrary local filesystem reads -> admin only
     if (
-        path.startswith("/api/v1/auth/tokens")
-        or path.startswith("/api/v1/security/")
+        _path_matches_prefix(path, "/api/v1/auth/tokens")
+        or _path_matches_prefix(path, "/api/v1/security")
+        or (_path_matches_prefix(path, "/api/v1/agent-skills") and not is_read)
+        or _path_matches_prefix(path, "/api/v1/agent/providers")
+        or path in (
+            "/api/v1/agent/test",
+            "/api/v1/agent/fetch-models",
+            "/api/v1/agent/config",
+            "/api/v1/agent/settings",
+        )
         or path == "/api/v1/system/prepare-quit"
         or path == "/api/v1/system/pick-directory"
         or "/import-local-dir" in path
@@ -485,17 +576,17 @@ def required_scope_for_request(method: str, path: str) -> str:
 
     # 2. Updater & backup/restore/team-sync -> update
     if (
-        path.startswith("/api/v1/system/update")
-        or path.startswith("/api/v1/backup")
-        or path.startswith("/api/v1/sync")
+        _path_matches_prefix(path, "/api/v1/system/update")
+        or _path_matches_prefix(path, "/api/v1/backup")
+        or _path_matches_prefix(path, "/api/v1/sync")
     ):
         return "update"
 
     # 3. Vault, credentials, TOTP, email/SMS OTP -> vault
     if (
-        path.startswith("/api/v1/vault")
-        or path.startswith("/api/v1/email-otp")
-        or path.startswith("/api/v1/sms-inbox")
+        _path_matches_prefix(path, "/api/v1/vault")
+        or _path_matches_prefix(path, "/api/v1/email-otp")
+        or _path_matches_prefix(path, "/api/v1/sms-inbox")
         or "/credentials" in path
         or "/totp" in path
     ):
@@ -553,26 +644,29 @@ def required_scope_for_request(method: str, path: str) -> str:
         return "read-only"
 
     # 7. Kernel mutations -> update
-    if path.startswith("/api/v1/kernels"):
+    if _path_matches_prefix(path, "/api/v1/kernels"):
         return "update"
 
     # 8. Browser control, social-ops, schedules, scraper, ai-web, ecommerce, proxies, groups
     if path == "/api/v1/default-browser/launch":
         return "browser-control"
 
-    if path.startswith((
-        "/api/v1/profiles",
-        "/api/v1/social-ops",
-        "/api/v1/sales-ops",
-        "/api/v1/schedules",
-        "/api/v1/scraper",
-        "/api/v1/ai-web",
-        "/api/v1/ecommerce",
-        "/api/v1/proxies",
-        "/api/v1/groups",
-        "/api/v1/memory-pool",
-        "/api/v1/agent",
-    )):
+    if any(
+        _path_matches_prefix(path, prefix)
+        for prefix in (
+            "/api/v1/profiles",
+            "/api/v1/social-ops",
+            "/api/v1/sales-ops",
+            "/api/v1/schedules",
+            "/api/v1/scraper",
+            "/api/v1/ai-web",
+            "/api/v1/ecommerce",
+            "/api/v1/proxies",
+            "/api/v1/groups",
+            "/api/v1/memory-pool",
+            "/api/v1/agent",
+        )
+    ):
         return "browser-control"
 
     from . import extensions_loader
@@ -805,6 +899,18 @@ def authorize_api_request(
         return True, "", "", ""
 
     m_upper = (method or "GET").upper()
+    req_scope = required_scope_for_request(m_upper, path)
+    has_scope = (
+        req_scope in auth_ctx.scopes
+        or (req_scope == "read-only" and "browser-control" in auth_ctx.scopes)
+    )
+    if not has_scope:
+        return (
+            False,
+            "SCOPE_DENIED",
+            f"当前 token 缺少所需权限 scope: {req_scope}",
+            req_scope,
+        )
 
     # Per-profile ACL check across path, query params, and JSON body
     if auth_ctx.profile_ids:
@@ -820,24 +926,24 @@ def authorize_api_request(
             query_params=query_params,
             json_body=json_body,
         )
+        # Fail-closed for mutating global resource routes without any whitelisted target profile ID
+        # (e.g., deleting proxies/groups, mutating schedules/settings/memory-pool, global clear-cache).
+        if (
+            m_upper not in ("GET", "HEAD")
+            and not target_pids
+            and any(_path_matches_prefix(path, p) for p in _GLOBAL_MUTATION_PREFIXES_DENIED_FOR_PROFILE_ACL)
+        ):
+            return (
+                False,
+                "PROFILE_ACL_DENIED",
+                f"当前受限环境白名单 token 不允许执行未绑定白名单环境的全局写操作 {m_upper} {path}",
+                "profile-acl",
+            )
         ok_acl, acl_code, acl_msg = check_profile_acl(auth_ctx, target_pids)
         if not ok_acl:
             return False, acl_code, acl_msg, "profile-acl"
 
-    req_scope = required_scope_for_request(m_upper, path)
-    if req_scope in auth_ctx.scopes:
-        return True, "", "", req_scope
-
-    # Convenience: browser-control implies read-only on non-secret GET/HEAD endpoints
-    if req_scope == "read-only" and "browser-control" in auth_ctx.scopes:
-        return True, "", "", req_scope
-
-    return (
-        False,
-        "SCOPE_DENIED",
-        f"当前 token 缺少所需权限 scope: {req_scope}",
-        req_scope,
-    )
+    return True, "", "", req_scope
 
 
 def get_token() -> str:
