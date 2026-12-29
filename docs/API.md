@@ -621,12 +621,18 @@ All page endpoints reject `Runtime.enable`, `Debugger.enable`, and `Console.enab
 | POST | `/profiles/{id}/pages/evaluate` | Evaluate JS without `Runtime.enable` (`expression`, `isolated`, `await_promise`) |
 | POST | `/profiles/{id}/pages/screenshot` | Capture viewport or `full_page` PNG/JPEG screenshot |
 
-## Built-In Multi-Window DeepSeek Side Agent (SSE Streaming, Per-Window Memory & Interactive Cards)
+## Built-In Multi-Window Side Agent (SSE Streaming, Per-Window Memory & Interactive Cards)
+
+The Side Agent sends function definitions with chat requests. Functions perform actions such as listing windows or reading a skill with `load_skill`. A skill supplies instructions and does not grant permission to perform actions.
+
+When using GPT-6 tools on `api.openai.com`, the agent streams from `/v1/responses` with `store: false` and replays encrypted reasoning in memory across tool calls. Compatible gateways keep using Chat Completions unless they explicitly report a tool and reasoning conflict. In that case the agent tries Responses on the same gateway. A successful connectivity test alone does not establish support for tool calls.
+
+For multi-step calls, the agent returns provider-specific fields such as Gemini thought signatures, Claude signed content blocks and DeepSeek reasoning to the same provider, base URL and model. This replay state stays in memory. If a restarted session cannot continue a tool call, start a new conversation. Support depends on the selected model and on the gateway preserving these fields.
 
 | Method | Path | Description |
 |---|---|---|
-| GET / PUT | `/agent/config` | Read or update encrypted DeepSeek official API key (`deepseek-chat` \| `deepseek-reasoner`) and default mode (`confirm_account` \| `confirm_publish` \| `auto`) |
-| POST | `/agent/test` | Test connectivity and latency against `https://api.deepseek.com` |
+| GET / PUT | `/agent/config` | Read provider settings or update the model, encrypted API key and default mode (`confirm_account` \| `confirm_publish` \| `auto`) |
+| POST | `/agent/test` | Test connectivity and latency with a text request to the selected provider |
 | POST | `/agent/chat` | Stream SSE (`text/event-stream`) events (`session`, `reasoning`, `text`, `step_start`, `step_done` with `window_frames` & structured `card`, `confirm_required` with `editable_drafts`, `done`); accepts `pinned_profile_ids` for `@Window` scoping |
 | POST | `/agent/confirm` | Approve/cancel a paused `confirm_id` (passing optional `selected_profile_ids` from picker cards or `draft_overrides` from inline draft editors) and resume SSE streaming |
 | POST | `/agent/stop` · `/agent/reset` | Abort an active agent run or start a fresh conversation session |
@@ -635,6 +641,34 @@ All page endpoints reject `Runtime.enable`, `Debugger.enable`, and `Console.enab
 | GET | `/agent/threads` | List persisted multi-session Side Agent conversation threads |
 | GET / DELETE | `/agent/threads/{thread_id}` | Load full timeline events (`ui_events`, `scope_profiles`) for a thread or delete it |
 | POST | `/agent/preview/{profile_id}` | Capture an on-demand live JPEG frame of a running browser window for the Multi-Window Live Monitor |
+
+### Local Side Agent skills
+
+Open **Local skills** beside the Side Agent input or in **Settings → Import API-Key**. Scan a repository, a collection of skill folders, or one folder containing `SKILL.md`. Select the skills you trust and save. All model providers share the selection. This feature is separate from `/agent-skills`, which installs Moltskin integration files for external agents.
+
+For example, save this UTF-8 file as `.agents/skills/weekly-report/SKILL.md` in a repository.
+
+```markdown
+---
+name: weekly-report
+description: Summarize this week's order volumes and flag missing data.
+---
+Use only the windows the user selected. Follow the [report format](references/format.md).
+```
+
+The assistant can match a request to the skill description. To load it explicitly, start a message with `$weekly-report` followed by a space and the task. Set `disable-model-invocation: true` in the YAML header for a skill that should only be available when explicitly requested. While a source is configured, a request for an unavailable skill stops before contacting the model.
+
+| Admin endpoint | Request and result |
+|---|---|
+| `POST /agent/skills/scan` | Send `{"path":"/work/reports"}`. Returns a normalized directory, names, descriptions, manual flags and skipped entries without saving or returning playbooks. |
+| `PUT /agent/skills` | Replace the selection with `{"sources":[{"path":"/work/reports/.agents/skills","enabled":["weekly-report"]}]}`. Empty `sources` removes all local sources. Removing a source leaves its files intact. |
+| `GET /agent/skills` | Refresh the saved sources and show available and enabled skills, skipped entries and unavailable directories. |
+
+- Use an absolute path or `~/…` on the daemon host. Repository detection checks `.agents/skills`, `.claude/skills`, `.codex/skills`, then `skills`. Scan separate folders explicitly to use multiple collections. Only immediate child skill directories are discovered. New skills start disabled. Changes to enabled files take effect without restarting.
+- Up to eight sources and 64 enabled skills. Names must be unique across the selection and cannot override bundled skills. Files are limited to 256 KiB each. The agent reads instructions with `load_skill(name="weekly-report")` and linked Markdown with `load_skill(name="weekly-report", reference="references/format.md")`. For long documents, pass the returned `next_offset` as `offset` until it is null.
+- A link such as `../orders/references/status.md` or `../orders/SKILL.md` works only if `orders` is an independently enabled sibling skill with the same folder name. Manual-only skills still require a direct request from the user.
+- The active model receives the names and short descriptions of enabled automatic skills and the requested content. The original playbooks and references stay out of stored tool results and future turns. A model may quote content in its replies. Review files before enabling them, especially when using a remote provider. Restoring a backup clears local skill grants.
+- Skills supply guidance. They cannot register tools, run local scripts, grant access to unrelated files or change approval settings. Workflows requiring a separate CLI, external agent session or local handoff file still need those capabilities.
 
 ## Open-Core Extensions
 

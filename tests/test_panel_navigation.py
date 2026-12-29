@@ -1864,3 +1864,79 @@ def test_new_profile_visible_from_later_page(panel):
     panel.click("#confirmProfile")
     expect(panel.locator("#rows tr .cell-name .txt").last).to_have_text("ZZ-last")
     expect(panel.locator('th[data-sort="name"]')).to_have_attribute("aria-sort", "ascending")
+
+
+def test_local_skill_directory_picker(panel, tmp_path):
+    repo = tmp_path / "运营 skills"
+    skill = repo / ".agents" / "skills" / "weekly-report"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: weekly-report\ndescription: Weekly reports\n---\nCheck totals.", encoding="utf-8",
+    )
+    responses = iter([
+        {"path": "", "cancelled": True, "supported": True},
+        {"path": str(repo), "cancelled": False, "supported": True},
+    ])
+    panel.route("**/api/v1/system/pick-directory", lambda route: route.fulfill(json={"data": next(responses)}))
+    panel.evaluate("toggleSideAgent(true)")
+    panel.locator("#agentLocalSkillsBtn").click()
+    dialog = panel.locator("#localSkillsMask")
+    path = dialog.locator("#localSkillsPath")
+    path.fill("keep this draft")
+    picker = dialog.locator("#localSkillsPick")
+    picker.click()
+    expect(dialog).to_have_attribute("aria-busy", "false")
+    expect(path).to_have_value("keep this draft")
+    expect(dialog.locator("#localSkillsError")).to_be_empty()
+    picker.click()
+    expect(dialog.get_by_role("checkbox", name="weekly-report")).not_to_be_checked()
+    expect(dialog).to_contain_text("运营 skills")
+    assert panel.evaluate("async () => (await api('/agent/skills')).sources") == []
+
+
+def test_local_skill_preview_selection_and_chat_shortcut(panel, tmp_path):
+    folder = tmp_path / "work" / ".agents" / "skills" / "weekly-report"
+    folder.mkdir(parents=True)
+    entry = folder / "SKILL.md"
+    entry.write_text("---\nname: weekly-report\ndescription: 'Create <b>weekly</b> reports'\n---\nCheck totals.", encoding="utf-8")
+    panel.goto("http://panel.test/#/settings")
+    panel.locator('[data-st-tab="ai"]').click()
+    panel.locator("#sLocalSkillsBtn").click()
+    dialog = panel.locator("#localSkillsMask")
+    expect(dialog).to_be_visible()
+    path = dialog.locator("#localSkillsPath")
+    path.fill("relative-folder")
+    path.press("Enter")
+    expect(dialog.locator("#localSkillsError")).not_to_be_empty()
+    path.fill(str(tmp_path / "work"))
+    dialog.locator("#localSkillsScan").click()
+    item = dialog.get_by_role("checkbox", name="weekly-report")
+    expect(item).not_to_be_checked()
+    expect(dialog).to_contain_text("Create <b>weekly</b> reports")
+    expect(dialog.locator("b")).to_have_count(0)
+    assert panel.evaluate("async () => (await api('/agent/skills')).sources") == []
+    search = dialog.locator("#localSkillsSearch")
+    search.fill("no such skill")
+    expect(item).not_to_be_visible()
+    search.fill("weekly")
+    item.check()
+    dialog.locator("#localSkillsSave").click()
+    expect(dialog).not_to_be_visible()
+
+    panel.evaluate("toggleSideAgent(true)")
+    panel.locator("#agentInput").fill("$4.50 this week")
+    panel.locator("#agentLocalSkillsBtn").click()
+    expect(item).to_be_checked()
+    path.fill("unscanned")
+    dialog.locator("[data-use-skill]").click()
+    expect(panel.locator("#agentInput")).to_have_value("$weekly-report $4.50 this week")
+    expect(panel.locator("#agentInput")).to_be_focused()
+    panel.locator("#agentLocalSkillsBtn").click()
+    dialog.locator("[data-use-skill]").click()
+    expect(panel.locator("#agentInput")).to_have_value("$weekly-report $4.50 this week")
+    panel.locator("#agentLocalSkillsBtn").click()
+    dialog.locator("[data-remove-source]").click()
+    dialog.locator("#localSkillsSave").click()
+    expect(dialog).not_to_be_visible()
+    assert panel.evaluate("async () => (await api('/agent/skills')).sources") == []
+    assert entry.is_file()
