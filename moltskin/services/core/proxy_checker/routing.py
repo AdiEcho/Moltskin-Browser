@@ -84,7 +84,7 @@ def routed_proxy_url(proxy_url: str | None):
     if not proxy_url:
         yield proxy_url
         return
-    endpoint = urlsplit(proxy_url)
+    endpoint = urlsplit(proxy_settings.normalize_proxy_url_scheme(proxy_url))
     try:
         scheme = proxy_settings.normalize_proxy_protocol(endpoint.scheme, "")
     except ValueError:

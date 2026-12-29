@@ -393,7 +393,8 @@ export async function resolveProxy(proxyUrl) {
   if (!raw) {
     return { proxyServer: "", bridge: null };
   }
-  const normalized = raw.includes("://") ? raw : `http://${raw}`;
+  const withScheme = raw.includes("://") ? raw : `http://${raw}`;
+  const normalized = withScheme.replace(/^socks5_tls:\/\//i, "socks5-tls://");
   const parsed = new URL(normalized);
   let protocol = parsed.protocol.replace(/:$/, "").toLowerCase();
   if (["socks5-tls", "socks5+tls", "socks5_tls", "socks5s", "socks5hs"].includes(protocol)) {

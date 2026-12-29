@@ -482,3 +482,28 @@ console.log(JSON.stringify({ rows, yamlRows }));
     assert res["yamlRows"][0]["status"] == "valid"
     assert res["yamlRows"][0]["item"]["protocol"] == "socks5-tls"
     assert res["yamlRows"][0]["item"]["name"] == "TLS住宅US"
+
+
+def test_socks5_tls_underscore_alias_in_url_parsers():
+    from moltskin import standalone
+    from moltskin.services.core import proxy_checker, proxy_settings
+
+    relay = proxy_settings.parse_relay_url("socks5_tls://u:p@proxy.example.com:443#us")
+    assert relay is not None
+    assert relay["protocol"] == "socks5-tls"
+    assert relay["host"] == "proxy.example.com"
+    assert relay["port"] == 443
+    assert relay["username"] == "u"
+    assert relay["password"] == "p"
+
+    proxy_arg, bridge = standalone._parse_proxy_url("socks5_tls://u:p@proxy.example.com:443#us")
+    try:
+        assert bridge is not None
+        assert proxy_arg == bridge.url
+        assert bridge.proxy["protocol"] == "socks5-tls"
+    finally:
+        if bridge is not None:
+            bridge.close()
+
+    with proxy_checker.routed_proxy_url("socks5_tls://u:p@proxy.example.com:443#us") as routed:
+        assert routed.startswith("http://127.0.0.1:")

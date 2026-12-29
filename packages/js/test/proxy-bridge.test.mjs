@@ -111,6 +111,7 @@ test("resolveProxy normalizes socks5-tls aliases and always enables ProxyBridge"
     "socks5-tls://proxy.example.com:443",
     "socks5s://u:p@proxy.example.com:443",
     "socks5+tls://proxy.example.com",
+    "socks5_tls://u:p@proxy.example.com:443#us",
   ]) {
     const { proxyServer, bridge } = await resolveProxy(url);
     try {

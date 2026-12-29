@@ -126,6 +126,8 @@ def _parse_proxy_url(proxy_url: str) -> tuple[str, ProxyBridge | None]:
         return "", None
     if "://" not in raw:
         raw = "http://" + raw
+    if raw.lower().startswith("socks5_tls://"):
+        raw = "socks5-tls://" + raw[len("socks5_tls://") :]
     parsed = urlsplit(raw)
     scheme = (parsed.scheme or "http").lower()
     if scheme in ("socks5-tls", "socks5+tls", "socks5_tls", "socks5s", "socks5hs"):

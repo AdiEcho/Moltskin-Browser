@@ -132,6 +132,11 @@ def system_proxy_url() -> str | None:
         return None
 
 
+def normalize_proxy_url_scheme(raw_url: str) -> str:
+    """Rewrite RFC-invalid underscore proxy schemes (e.g. ``socks5_tls://``) before ``urlsplit``."""
+    return re.sub(r"^socks5_tls://", "socks5-tls://", raw_url, flags=re.IGNORECASE)
+
+
 def parse_relay_url(raw_url: str | None) -> dict[str, Any] | None:
     """Parse a system proxy URL into ``{protocol, host, port, username, password, url}``."""
     text = str(raw_url or "").strip()
@@ -139,6 +144,7 @@ def parse_relay_url(raw_url: str | None) -> dict[str, Any] | None:
         return None
     if "://" not in text:
         text = f"http://{text}"
+    text = normalize_proxy_url_scheme(text)
     parsed = urlsplit(text)
     scheme = (parsed.scheme or "http").strip().lower()
     if scheme in _SOCKS5_TLS_ALIASES:
