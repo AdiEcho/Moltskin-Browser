@@ -1,5 +1,34 @@
 /* ---------------- 行内快捷「修改代理」弹窗逻辑 ---------------- */
 let quickProxyProfileId = null;
+let _qpLoadedPoolProxyId = null;
+let _qpCurrentProxyId = "";
+
+function syncQuickProxyRelayFields() {
+  const mode = $("qpRelayMode")?.value || "inherit";
+  const custom = mode === "always" || mode === "auto";
+  if ($("qpRelayUrl")) $("qpRelayUrl").hidden = !custom;
+  if ($("qpRelayNodeSelect")) $("qpRelayNodeSelect").hidden = !custom;
+}
+
+function populateQuickProxyRelayNodes(excludeId = "", selectedId = "") {
+  const sel = $("qpRelayNodeSelect");
+  if (!sel) return;
+  const others = (state.proxies || []).filter((x) => !excludeId || x.id !== excludeId);
+  sel.innerHTML = `<option value="">— 或选代理池其他节点作为前置 —</option>` + others.map((px) => (
+    `<option value="${esc(px.id)}">${esc(px.name)} (${esc(px.protocol)}://${esc(px.host)}:${esc(px.port)})</option>`
+  )).join("");
+  sel.value = selectedId || "";
+}
+
+function _loadPoolProxyAuxFields(px) {
+  if (!px) return;
+  _qpLoadedPoolProxyId = px.id;
+  if ($("qpRefreshUrl")) $("qpRefreshUrl").value = px.refresh_url || "";
+  if ($("qpAutoRefresh")) $("qpAutoRefresh").checked = Boolean(px.auto_refresh);
+  if ($("qpRelayMode")) $("qpRelayMode").value = px.relay_mode || "inherit";
+  if ($("qpRelayUrl")) $("qpRelayUrl").value = px.relay_url || "";
+  populateQuickProxyRelayNodes(px.id, px.relay_proxy_id || "");
+}
 
 function syncQuickProxyLayout() {
   const source = $("qpSourcePool").checked ? "pool" : "custom";
@@ -10,14 +39,18 @@ function syncQuickProxyLayout() {
   $("qpDirectCard").hidden = !isDirect;
   $("qpSmartWrap").hidden = source !== "custom";
   $("qpCustomInputs").hidden = !(source === "custom" && type !== "direct");
+  if ($("qpRelayRow")) $("qpRelayRow").hidden = isDirect;
   if ($("qpRefreshUrlRow")) $("qpRefreshUrlRow").hidden = isDirect;
   if (source === "pool" && $("qpPoolSelect").value) {
     const pickedPx = (state.proxies || []).find((x) => x.id === $("qpPoolSelect").value);
-    if (pickedPx && $("qpRefreshUrl") && document.activeElement !== $("qpRefreshUrl")) {
-      $("qpRefreshUrl").value = pickedPx.refresh_url || "";
-      if ($("qpAutoRefresh")) $("qpAutoRefresh").checked = Boolean(pickedPx.auto_refresh);
+    if (pickedPx && pickedPx.id !== _qpLoadedPoolProxyId) {
+      _loadPoolProxyAuxFields(pickedPx);
     }
+  } else if (source === "custom") {
+    _qpLoadedPoolProxyId = null;
+    populateQuickProxyRelayNodes(_qpCurrentProxyId, $("qpRelayNodeSelect")?.value || "");
   }
+  syncQuickProxyRelayFields();
   $("qpTestBtn").querySelector("span").textContent = isDirect ? "检测本机 IP" : "检测代理";
 }
 
@@ -46,6 +79,8 @@ function openQuickProxyModal(profileId, seqLabel = "") {
 
   if (p.proxy?.id) {
     const saved = state.proxies.find((x) => x.id === p.proxy.id) || p.proxy;
+    _qpCurrentProxyId = saved.id || "";
+    _qpLoadedPoolProxyId = saved.id || null;
     // Retest through the saved record. Custom fields deliberately never contain a stored password.
     const reuse = saved.has_password && $("qpPoolSelect").value === saved.id;
     $(reuse ? "qpSourcePool" : "qpSourceCustom").checked = true;
@@ -57,7 +92,12 @@ function openQuickProxyModal(profileId, seqLabel = "") {
     $("qpName").value = saved.name || "";
     if ($("qpRefreshUrl")) $("qpRefreshUrl").value = saved.refresh_url || "";
     if ($("qpAutoRefresh")) $("qpAutoRefresh").checked = Boolean(saved.auto_refresh);
+    if ($("qpRelayMode")) $("qpRelayMode").value = saved.relay_mode || "inherit";
+    if ($("qpRelayUrl")) $("qpRelayUrl").value = saved.relay_url || "";
+    populateQuickProxyRelayNodes(saved.id || "", saved.relay_proxy_id || "");
   } else {
+    _qpCurrentProxyId = "";
+    _qpLoadedPoolProxyId = null;
     $("qpSourceCustom").checked = true;
     $("qpType").value = "direct";
     $("qpHost").value = "";
@@ -67,6 +107,9 @@ function openQuickProxyModal(profileId, seqLabel = "") {
     $("qpName").value = "";
     if ($("qpRefreshUrl")) $("qpRefreshUrl").value = "";
     if ($("qpAutoRefresh")) $("qpAutoRefresh").checked = false;
+    if ($("qpRelayMode")) $("qpRelayMode").value = "inherit";
+    if ($("qpRelayUrl")) $("qpRelayUrl").value = "";
+    populateQuickProxyRelayNodes("", "");
   }
   renderDirectIpHints();
   syncQuickProxyLayout();
@@ -76,6 +119,13 @@ function openQuickProxyModal(profileId, seqLabel = "") {
 $("qpSourceCustom").onchange = $("qpSourcePool").onchange = syncQuickProxyLayout;
 $("qpType").onchange = syncQuickProxyLayout;
 $("qpPoolSelect").onchange = syncQuickProxyLayout;
+$("qpRelayMode")?.addEventListener("change", syncQuickProxyRelayFields);
+$("qpRelayNodeSelect")?.addEventListener("change", () => {
+  if ($("qpRelayNodeSelect").value && $("qpRelayUrl")) $("qpRelayUrl").value = "";
+});
+$("qpRelayUrl")?.addEventListener("input", () => {
+  if ($("qpRelayUrl").value.trim() && $("qpRelayNodeSelect")) $("qpRelayNodeSelect").value = "";
+});
 
 async function parseQuickProxyPaste(rawText, { quiet = false } = {}) {
   const text = (rawText ?? $("qpPasteText").value).trim();
@@ -153,11 +203,37 @@ $("qpTestBtn").onclick = async () => {
     let res;
     if (source === "pool") {
       const pid = $("qpPoolSelect").value;
-      const qs = new URLSearchParams({ channel });
-      if (quickProxyProfileId) qs.set("exclude_profile_id", quickProxyProfileId);
-      res = await api(`/proxies/${pid}/check?${qs.toString()}`, { method: "POST" });
-      await refreshProxies();
-      await refresh({ silent: true });
+      const pickedPx = (state.proxies || []).find((x) => x.id === pid);
+      const qpRelayMode = $("qpRelayMode")?.value || "inherit";
+      const qpRelayCustom = qpRelayMode === "always" || qpRelayMode === "auto";
+      const qpRelayNode = qpRelayCustom ? ($("qpRelayNodeSelect")?.value || "") : "";
+      const qpRelayUrl = (qpRelayCustom && !qpRelayNode) ? ($("qpRelayUrl")?.value || "").trim() : "";
+      const relayChanged = Boolean(
+        pickedPx && (
+          qpRelayMode !== (pickedPx.relay_mode || "inherit")
+          || (qpRelayCustom && (qpRelayNode !== (pickedPx.relay_proxy_id || "") || qpRelayUrl !== (pickedPx.relay_url || "")))
+        )
+      );
+      if (relayChanged) {
+        // Test via /proxies/test with proxy_id so unsaved relay overrides never mutate DB on Cancel.
+        const testBody = {
+          proxy_id: pid,
+          relay_mode: qpRelayMode,
+          channel,
+          exclude_profile_id: quickProxyProfileId || null,
+        };
+        if (qpRelayCustom) {
+          testBody.relay_url = qpRelayUrl;
+          testBody.relay_proxy_id = qpRelayNode;
+        }
+        res = await api("/proxies/test", { method: "POST", body: JSON.stringify(testBody) });
+      } else {
+        const qs = new URLSearchParams({ channel });
+        if (quickProxyProfileId) qs.set("exclude_profile_id", quickProxyProfileId);
+        res = await api(`/proxies/${pid}/check?${qs.toString()}`, { method: "POST" });
+        await refreshProxies();
+        await refresh({ silent: true });
+      }
     } else {
       if (!$("qpHost").value.trim() && $("qpPasteText").value.trim()) {
         const parsed = await parseQuickProxyPaste($("qpPasteText").value);
@@ -166,6 +242,10 @@ $("qpTestBtn").onclick = async () => {
       const host = $("qpHost").value.trim();
       const port = Number($("qpPort").value);
       if (!host || !port) throw new Error("请先粘贴代理内容或填写主机与端口");
+      const qpRelayMode = $("qpRelayMode")?.value || "inherit";
+      const qpRelayCustom = qpRelayMode === "always" || qpRelayMode === "auto";
+      const qpRelayNode = qpRelayCustom ? ($("qpRelayNodeSelect")?.value || "") : "";
+      const qpRelayUrl = (qpRelayCustom && !qpRelayNode) ? ($("qpRelayUrl")?.value || "").trim() : "";
       res = await api("/proxies/test", {
         method: "POST",
         body: JSON.stringify({
@@ -174,6 +254,9 @@ $("qpTestBtn").onclick = async () => {
           port,
           username: $("qpUser").value.trim() || null,
           password: $("qpPass").value || null,
+          relay_mode: qpRelayMode,
+          relay_url: qpRelayUrl || null,
+          relay_proxy_id: qpRelayNode || null,
           channel,
           exclude_profile_id: quickProxyProfileId || null,
         }),
@@ -242,12 +325,35 @@ $("qpConfirmBtn").onclick = async () => {
   const autoRefresh = Boolean($("qpAutoRefresh")?.checked);
   let body;
 
+  const qpRelayMode = $("qpRelayMode")?.value || "inherit";
+  const qpRelayCustom = qpRelayMode === "always" || qpRelayMode === "auto";
+  const qpRelayNode = qpRelayCustom ? ($("qpRelayNodeSelect")?.value || "") : "";
+  const qpRelayUrl = (qpRelayCustom && !qpRelayNode) ? ($("qpRelayUrl")?.value || "").trim() : "";
+
   if (source === "pool") {
+    const pid = $("qpPoolSelect").value || null;
+    const pickedPx = pid ? (state.proxies || []).find((x) => x.id === pid) : null;
+    const extraPoolEdits = {};
+    if (pickedPx) {
+      if (refreshUrl !== (pickedPx.refresh_url || "")) extraPoolEdits.refresh_url = refreshUrl;
+      if (autoRefresh !== Boolean(pickedPx.auto_refresh)) extraPoolEdits.auto_refresh = autoRefresh;
+      const modeChanged = qpRelayMode !== (pickedPx.relay_mode || "inherit");
+      const targetChanged = qpRelayCustom && (
+        qpRelayNode !== (pickedPx.relay_proxy_id || "") || qpRelayUrl !== (pickedPx.relay_url || "")
+      );
+      if (modeChanged || targetChanged) {
+        extraPoolEdits.relay_mode = qpRelayMode;
+        if (qpRelayCustom) {
+          extraPoolEdits.relay_url = qpRelayUrl;
+          extraPoolEdits.relay_proxy_id = qpRelayNode;
+        }
+      }
+    }
     body = {
       mode: "pool",
-      proxy_id: $("qpPoolSelect").value || null,
+      proxy_id: pid,
       channel,
-      ...(($("qpPoolSelect").value) ? { refresh_url: refreshUrl, auto_refresh: autoRefresh } : {}),
+      ...extraPoolEdits,
     };
   } else {
     if ($("qpType").value === "direct" && $("qpPasteText").value.trim()) {
@@ -268,6 +374,9 @@ $("qpConfirmBtn").onclick = async () => {
         port,
         username: $("qpUser").value.trim() || null,
         password: $("qpPass").value || null,
+        relay_mode: qpRelayMode,
+        relay_url: qpRelayUrl,
+        relay_proxy_id: qpRelayNode || null,
         refresh_url: refreshUrl,
         auto_refresh: autoRefresh,
         channel,
