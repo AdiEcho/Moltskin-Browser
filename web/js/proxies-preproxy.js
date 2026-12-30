@@ -42,13 +42,80 @@ async function loadPreproxyStatus() {
   }
 }
 
+function _ppShortAddr(url) {
+  return String(url || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^[^@/]*@/, "").replace(/\/+$/, "");
+}
+
+function _renderGlobalPreproxyRoute() {
+  const box = $("preproxyRoute");
+  if (!box) return;
+  const mode = $("preproxyMode")?.value || "auto";
+  const source = $("preproxySource")?.value || "system";
+  const sysAddr = _ppShortAddr(_preproxyState?.system_proxy_url || "");
+  const addr = source === "custom" ? _ppShortAddr($("preproxyUrlInput")?.value || "") : sysAddr;
+  const node = (cap, val, cls = "") => `<div class="rx-route-node ${cls}"><i aria-hidden="true"></i><small>${cap}</small><b>${val}</b></div>`;
+  let relay;
+  if (mode === "off" || !addr) {
+    relay = node("<span>前置代理</span>", "<span>直连</span>", "is-skip");
+  } else {
+    relay = node(mode === "always" ? "<span>始终中转</span>" : "<span>智能中转</span>", esc(addr), "is-relay");
+  }
+  box.innerHTML = [
+    node("<span>本机出口</span>", "<span>浏览器</span>"),
+    relay,
+    node("<span>落地 IP</span>", "<span>住宅 / ISP</span>", "is-exit"),
+    node("<span>目标网站</span>", "Web"),
+  ].join("");
+}
+
 function _syncPreproxyModalFields() {
   const mode = $("preproxyMode")?.value || "auto";
   const source = $("preproxySource")?.value || "system";
   if ($("preproxySourceField")) $("preproxySourceField").hidden = mode === "off";
   if ($("preproxyCustomBox")) $("preproxyCustomBox").hidden = mode === "off" || source !== "custom";
+  if ($("preproxySystemHint")) $("preproxySystemHint").hidden = source === "custom";
   if ($("preproxyProbeBtn")) $("preproxyProbeBtn").disabled = mode === "off";
+  document.querySelectorAll("#preproxyMask [data-pp-mode]").forEach((el) => {
+    const on = el.dataset.ppMode === mode;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-checked", on ? "true" : "false");
+    el.tabIndex = on ? 0 : -1;
+  });
+  document.querySelectorAll("#preproxyMask [data-pp-src]").forEach((el) => {
+    const on = el.dataset.ppSrc === source;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  _renderGlobalPreproxyRoute();
 }
+
+document.querySelectorAll("#preproxyMask [data-pp-mode]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const sel = $("preproxyMode");
+    if (!sel || sel.value === el.dataset.ppMode) return _syncPreproxyModalFields();
+    sel.value = el.dataset.ppMode;
+    sel.dispatchEvent(new Event("change"));
+  });
+});
+document.querySelectorAll("#preproxyMask [data-pp-src]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const sel = $("preproxySource");
+    if (!sel || sel.value === el.dataset.ppSrc) return _syncPreproxyModalFields();
+    sel.value = el.dataset.ppSrc;
+    sel.dispatchEvent(new Event("change"));
+  });
+});
+$("preproxyMask")?.querySelector(".rx-opts")?.addEventListener("keydown", (e) => {
+  if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(e.key)) return;
+  const opts = [...document.querySelectorAll("#preproxyMask [data-pp-mode]")];
+  const idx = opts.findIndex((o) => o.classList.contains("is-active"));
+  const step = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+  const next = opts[(Math.max(idx, 0) + step + opts.length) % opts.length];
+  e.preventDefault();
+  next.click();
+  next.focus();
+});
+$("preproxyUrlInput")?.addEventListener("input", _renderGlobalPreproxyRoute);
 
 function _populatePreproxyPoolSelect() {
   const sel = $("preproxyPoolSelect");
@@ -87,7 +154,7 @@ async function openPreproxyModal() {
   }
   _populatePreproxyPoolSelect();
   _syncPreproxyModalFields();
-  openModal("preproxyMask", useCustom ? $("preproxyUrlInput") : $("preproxyMode"));
+  openModal("preproxyMask", useCustom ? $("preproxyUrlInput") : (document.querySelector("#preproxyMask [data-pp-mode].is-active") || $("savePreproxyBtn")));
 }
 
 if ($("preproxyMode")) $("preproxyMode").addEventListener("change", _syncPreproxyModalFields);
@@ -102,6 +169,7 @@ if ($("preproxyPoolSelect")) {
     const val = $("preproxyPoolSelect").value;
     if (val && $("preproxyUrlInput")) {
       $("preproxyUrlInput").value = val;
+      _renderGlobalPreproxyRoute();
       $("preproxyPoolSelect").value = "";
     }
   });
@@ -149,6 +217,7 @@ if ($("preproxyScanBtn")) {
       )).join("");
       if ($("preproxyUrlInput") && !$("preproxyUrlInput").value.trim()) {
         $("preproxyUrlInput").value = list[0].url;
+        _renderGlobalPreproxyRoute();
       }
       toast(`扫描到 ${list.length} 个本机代理端口，点击标签可快速填入`);
     } catch (err) {
@@ -164,6 +233,7 @@ if ($("preproxyDetectedList")) {
     const chip = e.target.closest("[data-pick-preproxy]");
     if (!chip || !$("preproxyUrlInput")) return;
     $("preproxyUrlInput").value = chip.dataset.pickPreproxy || "";
+    _renderGlobalPreproxyRoute();
     $("preproxyUrlInput").focus();
   });
 }
@@ -247,6 +317,51 @@ if ($("savePreproxyBtn")) {
 /* ---------------- 单条代理独立前置配置弹窗 ---------------- */
 let _editingRelayProxyId = null;
 
+function _piShortAddr(url) {
+  return String(url || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/^[^@/]*@/, "").replace(/\/+$/, "");
+}
+
+function _piChainNode(caption, value, cls = "") {
+  return `<div class="rx-route-node ${cls}"><i aria-hidden="true"></i><small>${caption}</small><b>${value}</b></div>`;
+}
+
+function _renderPiRelayChain() {
+  const box = $("piRelayChain");
+  if (!box) return;
+  const px = (state.proxies || []).find((x) => x.id === _editingRelayProxyId);
+  const mode = $("piRelayMode")?.value || "inherit";
+  const src = $("piRelaySource")?.value || "url";
+  const g = _preproxyState || {};
+  const globalAddr = _piShortAddr(g.custom_relay_url || g.system_proxy_url || "");
+  const arrow = "";
+
+  let relayHtml = "";
+  if (mode === "off" || (mode === "inherit" && (g.relay_mode === "off" || !globalAddr))) {
+    relayHtml = _piChainNode("<span>前置代理</span>", "<span>直连</span>", "is-skip");
+  } else if (mode === "inherit") {
+    relayHtml = _piChainNode("<span>跟随全局前置设置</span>", esc(globalAddr), "is-relay");
+  } else {
+    let val = "";
+    if (src === "node") {
+      const node = (state.proxies || []).find((x) => x.id === ($("piRelayNodeSelect")?.value || ""));
+      val = node ? esc(node.name) : "—";
+    } else if (src === "url") {
+      val = esc(_piShortAddr($("piRelayUrl")?.value || "")) || "—";
+    } else {
+      val = esc(globalAddr) || "—";
+    }
+    const cap = mode === "always" ? "<span>始终中转</span>" : "<span>智能回退</span>";
+    relayHtml = _piChainNode(cap, val, mode === "auto" ? "is-relay is-auto" : "is-relay");
+  }
+  const exitVal = px ? esc(`${px.host}:${px.port}`) : "—";
+  box.innerHTML = [
+    _piChainNode("<span>本机出口</span>", "<span>浏览器</span>", "is-edge"),
+    relayHtml,
+    _piChainNode("<span>落地 IP</span>", exitVal, "is-exit"),
+    _piChainNode("<span>目标网站</span>", "Web", "is-edge"),
+  ].join(arrow);
+}
+
 function _syncProxyItemRelayFields() {
   const mode = $("piRelayMode")?.value || "inherit";
   const custom = mode === "always" || mode === "auto";
@@ -254,17 +369,56 @@ function _syncProxyItemRelayFields() {
   if ($("piRelayCustomBox")) $("piRelayCustomBox").hidden = !custom;
   if ($("piRelayUrlWrap")) $("piRelayUrlWrap").hidden = !custom || src !== "url";
   if ($("piRelayNodeWrap")) $("piRelayNodeWrap").hidden = !custom || src !== "node";
+  document.querySelectorAll("#proxyItemRelayMask [data-pi-mode]").forEach((el) => {
+    const on = el.dataset.piMode === mode;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-checked", on ? "true" : "false");
+    el.tabIndex = on ? 0 : -1;
+  });
+  document.querySelectorAll("#proxyItemRelayMask [data-pi-src]").forEach((el) => {
+    const on = el.dataset.piSrc === src;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  _renderPiRelayChain();
 }
+
+document.querySelectorAll("#proxyItemRelayMask [data-pi-mode]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const sel = $("piRelayMode");
+    if (!sel || sel.value === el.dataset.piMode) return _syncProxyItemRelayFields();
+    sel.value = el.dataset.piMode;
+    sel.dispatchEvent(new Event("change"));
+  });
+});
+document.querySelectorAll("#proxyItemRelayMask [data-pi-src]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const sel = $("piRelaySource");
+    if (!sel || sel.value === el.dataset.piSrc) return _syncProxyItemRelayFields();
+    sel.value = el.dataset.piSrc;
+    sel.dispatchEvent(new Event("change"));
+  });
+});
+$("proxyItemRelayMask")?.querySelector(".pi-mode-grid")?.addEventListener("keydown", (e) => {
+  const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"];
+  if (!keys.includes(e.key)) return;
+  const cards = [...document.querySelectorAll("#proxyItemRelayMask [data-pi-mode]")];
+  const idx = cards.findIndex((c) => c.classList.contains("is-active"));
+  const step = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+  const next = cards[(Math.max(idx, 0) + step + cards.length) % cards.length];
+  e.preventDefault();
+  next.click();
+  next.focus();
+});
+$("piRelayUrl")?.addEventListener("input", _renderPiRelayChain);
+$("piRelayNodeSelect")?.addEventListener("change", _renderPiRelayChain);
 
 function openProxyItemRelayModal(proxyId) {
   const px = (state.proxies || []).find((x) => x.id === proxyId);
   if (!px) return;
   _editingRelayProxyId = px.id;
-  if ($("proxyItemRelayTitle")) {
-    $("proxyItemRelayTitle").textContent = `单条代理前置配置 · ${px.name}`;
-  }
   if ($("piRelayTargetInfo")) {
-    $("piRelayTargetInfo").textContent = `目标落地代理：${px.protocol}://${px.host}:${px.port}`;
+    $("piRelayTargetInfo").innerHTML = `<b>${esc(px.name)}</b><span class="mono">${esc(`${px.protocol}://${px.host}:${px.port}`)}</span>`;
   }
   const mode = px.relay_mode || "inherit";
   if ($("piRelayMode")) $("piRelayMode").value = mode;
@@ -291,7 +445,7 @@ function openProxyItemRelayModal(proxyId) {
     sel.value = px.relay_proxy_id || "";
   }
   _syncProxyItemRelayFields();
-  openModal("proxyItemRelayMask", $("piRelayMode"));
+  openModal("proxyItemRelayMask", document.querySelector("#proxyItemRelayMask [data-pi-mode].is-active") || $("piRelaySaveBtn"));
 }
 
 $("piRelayMode")?.addEventListener("change", _syncProxyItemRelayFields);
@@ -322,6 +476,7 @@ $("piRelayScanBtn")?.addEventListener("click", async () => {
     )).join("");
     if ($("piRelayUrl") && !$("piRelayUrl").value.trim()) {
       $("piRelayUrl").value = list[0].url;
+      _renderPiRelayChain();
     }
     toast(`扫描到 ${list.length} 个本机代理端口`);
   } catch (err) {
@@ -335,6 +490,7 @@ $("piRelayDetectedList")?.addEventListener("click", (e) => {
   const chip = e.target.closest("[data-pick-pi-relay]");
   if (!chip || !$("piRelayUrl")) return;
   $("piRelayUrl").value = chip.dataset.pickPiRelay || "";
+  _renderPiRelayChain();
   $("piRelayUrl").focus();
 });
 
