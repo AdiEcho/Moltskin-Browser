@@ -109,15 +109,16 @@ def _ensure_ai_table(conn: sqlite3.Connection) -> None:
     if "PYTEST_CURRENT_TEST" not in os.environ:
         fixed_flag = conn.execute("SELECT value FROM settings WHERE key='ai_starter_locale_fix_v1'").fetchone()
         if not fixed_flag:
-            # Repair un-proxied starter AI windows that previously received random fr-FR / ja-JP locales
+            # Repair un-proxied starter AI windows that previously received random fr-FR / ja-JP locales:
+            # clear to empty with locale_auto=1 so launch/proxy-bind genuinely follows exit IP.
             conn.execute(
-                "UPDATE profiles SET browser_language='zh-CN', browser_timezone='Asia/Shanghai', locale_auto=1 "
-                "WHERE proxy_id IS NULL AND social_platform='deepseek' AND browser_language NOT LIKE 'zh%'"
+                "UPDATE profiles SET browser_language='', browser_timezone='', locale_auto=1 "
+                "WHERE proxy_id IS NULL AND social_platform='deepseek' AND browser_language != '' AND browser_language NOT LIKE 'zh%'"
             )
             conn.execute(
-                "UPDATE profiles SET browser_language='en-US', browser_timezone='America/Los_Angeles', locale_auto=1 "
+                "UPDATE profiles SET browser_language='', browser_timezone='', locale_auto=1 "
                 "WHERE proxy_id IS NULL AND social_platform IN ('chatgpt','claude','gemini','grok','perplexity') "
-                "AND browser_language NOT LIKE 'en%'"
+                "AND browser_language != '' AND browser_language NOT LIKE 'en%'"
             )
             # If a platform has only 1 window and was left in noisy mode without multi-account need, normalize to pure_native
             for pk in AI_WEB_KEYS:
@@ -172,21 +173,30 @@ def _build_hardened_bundle(
         proxy_timezone=px_timezone,
         exclude_signatures=existing_hw or None,
     )
-    # Without a bound proxy: DeepSeek defaults to zh-CN/Asia/Shanghai; overseas AI defaults to clean en-US baseline
-    # while keeping `locale_auto=1` so binding any proxy auto-syncs locale & timezone at launch.
-    lang = str(preset.get("browser_language") or "en-US")
-    tz = str(preset.get("browser_timezone") or "America/Los_Angeles")
-    if not px_country:
-        if platform == "deepseek":
-            lang = "zh-CN"
-            tz = "Asia/Shanghai"
-        else:
-            lang = "en-US"
-            tz = "America/Los_Angeles"
-
     from .. import profile_defaults
 
     defs = profile_defaults.get_profile_defaults()
+    # Align locale & timezone honestly with `locale_auto`:
+    # - Bound proxy with known geo: preset already matched proxy geo -> locale_auto=1.
+    # - Bound proxy without probed geo yet: leave empty with locale_auto=1 so probe/launch auto-syncs.
+    # - Direct (no proxy): resolve real host exit IP geo when cached; otherwise leave empty with
+    #   locale_auto=1 (never hardcode fake en-US/America/Los_Angeles) so launch/proxy-bind follows real exit IP.
+    lang = str(preset.get("browser_language") or "").strip()
+    tz = str(preset.get("browser_timezone") or "").strip()
+    locale_auto = 1
+    if proxy_id:
+        if not px_country:
+            lang = ""
+            tz = ""
+    else:
+        ip_lang, ip_tz = profile_defaults.resolve_ip_locale(allow_cached_direct_ip=True)
+        if ip_lang and ip_tz:
+            lang = ip_lang
+            tz = ip_tz
+        else:
+            lang = ""
+            tz = ""
+
     policies = profile_defaults.normalize_new_profile_policies(
         has_proxy=bool(proxy_id),
         defaults=defs,
@@ -202,7 +212,7 @@ def _build_hardened_bundle(
     preset["local_fonts"] = policies["local_fonts"]
     preset["webrtc_policy"] = policies["webrtc_policy"]
     preset["geolocation"] = "auto"
-    preset["locale_auto"] = 1
+    preset["locale_auto"] = locale_auto
     return preset, px_exit_ip
 
 
