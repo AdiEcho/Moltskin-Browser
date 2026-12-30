@@ -34,7 +34,7 @@ DEEPSEEK_MODELS = ("deepseek-chat", "deepseek-flash", "deepseek-reasoner", "deep
 AGENT_MODES = ("confirm_account", "confirm_publish", "auto")
 AGENT_INPUT_MODES = ("auto", "fast", "human")
 VALID_PROTOCOLS = ("openai", "anthropic")
-DEFAULT_MAX_TOOL_ROUNDS = 20
+DEFAULT_MAX_TOOL_ROUNDS = 40
 MIN_MAX_TOOL_ROUNDS = 5
 MAX_MAX_TOOL_ROUNDS = 100
 _CUSTOM_PROVIDER_ID_RE = re.compile(r"^custom_[a-z0-9]{6,16}$")
@@ -55,7 +55,7 @@ def normalize_max_tool_rounds(
     default: int = DEFAULT_MAX_TOOL_ROUNDS,
     strict: bool = False,
 ) -> int:
-    """Validate or clamp Side Agent max tool rounds per turn (5..100, default 20)."""
+    """Validate or clamp Side Agent max tool rounds per turn (5..100, default 40)."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         if strict:
             raise ValueError(f"单轮最大工具执行轮次需为 {MIN_MAX_TOOL_ROUNDS}–{MAX_MAX_TOOL_ROUNDS} 之间的整数")

@@ -727,14 +727,14 @@ if ($("agentInputModeSelect")) {
       value: "20",
       icon: "#i-layers",
       title: "20 轮",
-      badge: "默认",
+      badge: "",
       desc: "适合常规浏览、查询与单步操作，稳健省 Token",
     },
     {
       value: "40",
       icon: "#i-layers",
       title: "40 轮",
-      badge: "",
+      badge: "默认",
       desc: "适合多页面跳转、批量填表与完整发帖流程",
     },
     {
@@ -840,7 +840,7 @@ if ($("agentInputModeSelect")) {
   }
 
   function buildMaxRoundsMenuHtml() {
-    const cur = String(agentState.maxToolRounds || 20);
+    const cur = String(agentState.maxToolRounds || 40);
     return buildRichModeMenuHtml("单轮最大工具执行轮次", ROUNDS_OPTIONS, cur, "data-cpop-rounds")
       + `<div class="ag-cpop-foot ag-cpop-rounds-foot">
            <span class="ag-cpop-custom-lbl">自定义 (5–100)</span>

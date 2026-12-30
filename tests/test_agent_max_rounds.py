@@ -38,15 +38,15 @@ def _auth_headers() -> dict[str, str]:
 
 
 def test_normalize_max_tool_rounds_bounds_and_strict_mode():
-    assert DEFAULT_MAX_TOOL_ROUNDS == 20
+    assert DEFAULT_MAX_TOOL_ROUNDS == 40
     assert MIN_MAX_TOOL_ROUNDS == 5
     assert MAX_MAX_TOOL_ROUNDS == 100
 
-    assert normalize_max_tool_rounds(None) == 20
-    assert normalize_max_tool_rounds("40") == 40
+    assert normalize_max_tool_rounds(None) == 40
+    assert normalize_max_tool_rounds("20") == 20
     assert normalize_max_tool_rounds(1) == 5
     assert normalize_max_tool_rounds(999) == 100
-    assert normalize_max_tool_rounds("bad") == 20
+    assert normalize_max_tool_rounds("bad") == 40
 
     assert normalize_max_tool_rounds(5, strict=True) == 5
     assert normalize_max_tool_rounds("60", strict=True) == 60
@@ -63,15 +63,15 @@ def test_agent_config_api_persists_and_validates_max_tool_rounds(data_dir):
     with TestClient(main.app) as client:
         r0 = client.get("/api/v1/agent/config", headers=_auth_headers())
         assert r0.status_code == 200
-        assert r0.json()["data"]["max_tool_rounds"] == 20
+        assert r0.json()["data"]["max_tool_rounds"] == 40
 
         r1 = client.put(
             "/api/v1/agent/config",
             headers=_auth_headers(),
-            json={"max_tool_rounds": 40},
+            json={"max_tool_rounds": 60},
         )
         assert r1.status_code == 200
-        assert r1.json()["data"]["max_tool_rounds"] == 40
+        assert r1.json()["data"]["max_tool_rounds"] == 60
 
         r2 = client.put(
             "/api/v1/agent/config",

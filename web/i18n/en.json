@@ -5968,7 +5968,10 @@
     "继续执行": "Continue",
     "调高轮次上限": "Raise Round Limit",
     "单轮最大工具执行轮次需为 5–100 之间的整数": "Max tool rounds per turn must be an integer between 5 and 100",
-    "保存轮次上限失败": "Failed to save max tool rounds"
+    "保存轮次上限失败": "Failed to save max tool rounds",
+    "默认 40 轮，支持 5–100 轮；连续失败仍会自动熔断保护": "Default 40 rounds (5–100 supported); consecutive failures still trip the safety breaker",
+    "20 轮 · 轻量": "20 · Light",
+    "40 轮 · 默认": "40 · Default"
   },
   "tpl": [
     [

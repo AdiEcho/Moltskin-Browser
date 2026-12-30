@@ -166,7 +166,7 @@ const agentState = {
   title: "新对话",
   mode: "confirm_account",
   inputMode: "auto",
-  maxToolRounds: 20,
+  maxToolRounds: 40,
   provider: "deepseek",
   providerName: "DeepSeek",
   baseUrl: "https://api.deepseek.com",
@@ -449,13 +449,13 @@ function syncAgentModeUI() {
   }
   const maxRounds = Number.isInteger(Number(agentState.maxToolRounds))
     ? Math.max(5, Math.min(100, Number(agentState.maxToolRounds)))
-    : 20;
+    : 40;
   agentState.maxToolRounds = maxRounds;
   if ($("agentRoundsLabel")) {
     $("agentRoundsLabel").textContent = `${maxRounds}轮`;
   }
   if ($("agentRoundsBtn")) {
-    $("agentRoundsBtn").dataset.highRounds = maxRounds > 20 ? "true" : "false";
+    $("agentRoundsBtn").dataset.highRounds = maxRounds > 40 ? "true" : "false";
     $("agentRoundsBtn").title = `单轮工具上限：${maxRounds} 轮（点击调整）`;
   }
   if ($("sAgentMaxRoundsInput") && document.activeElement !== $("sAgentMaxRoundsInput")) {

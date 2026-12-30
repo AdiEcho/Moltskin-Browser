@@ -5965,7 +5965,10 @@
     "继续执行": "Continua",
     "调高轮次上限": "Aumenta limite",
     "单轮最大工具执行轮次需为 5–100 之间的整数": "Il limite di round deve essere un intero tra 5 e 100",
-    "保存轮次上限失败": "Impossibile salvare il limite di round"
+    "保存轮次上限失败": "Impossibile salvare il limite di round",
+    "默认 40 轮，支持 5–100 轮；连续失败仍会自动熔断保护": "Predefinito 40 (supporta 5–100); gli errori consecutivi attivano comunque la protezione",
+    "20 轮 · 轻量": "20 · Leggero",
+    "40 轮 · 默认": "40 · Predef."
   },
   "tpl": [
     [

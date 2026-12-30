@@ -431,7 +431,7 @@ class _AgentExecutorMixin:
         approved_call_ids: set[str] | None = None,
         cancel_ev: threading.Event | None = None,
         round_num: int = 0,
-        max_rounds: int = 20,
+        max_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
     ) -> Iterator[str]:
         ev_flag = cancel_ev or sess.cancel_event
         approved_set = approved_call_ids or set()
