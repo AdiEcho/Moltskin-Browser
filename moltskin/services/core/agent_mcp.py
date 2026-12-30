@@ -272,7 +272,10 @@ def list_server_tools(server: dict[str, Any]) -> list[dict[str, Any]]:
             result = await session.list_tools()
             tools = []
             for tool in (getattr(result, "tools", None) or []):
-                schema = getattr(tool, "inputSchema", None) or {}
+                schema = getattr(tool, "input_schema", None)
+                if schema is None:
+                    schema = getattr(tool, "inputSchema", None)
+                schema = schema or {}
                 tools.append(
                     {
                         "name": str(getattr(tool, "name", "") or ""),
@@ -373,7 +376,9 @@ def call_server_tool(server_name: str, tool: str, arguments: dict[str, Any]) -> 
             if getattr(c, "type", "") == "text"
         ]
         message = "\n".join(texts)[:8000]
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(result, "structured_content", None)
+        if structured is None:
+            structured = getattr(result, "structuredContent", None)
         if not message and structured is not None:
             try:
                 message = json.dumps(structured, ensure_ascii=False)[:8000]
@@ -381,7 +386,10 @@ def call_server_tool(server_name: str, tool: str, arguments: dict[str, Any]) -> 
                 message = ""
         if not message:
             message = tool
-        is_error = bool(getattr(result, "isError", False))
+        raw_is_error = getattr(result, "is_error", None)
+        if raw_is_error is None:
+            raw_is_error = getattr(result, "isError", False)
+        is_error = bool(raw_is_error)
         payload: dict[str, Any] = {
             "server": server_name,
             "tool": tool,

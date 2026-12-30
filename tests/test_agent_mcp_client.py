@@ -501,3 +501,58 @@ def test_get_active_agent_tools_includes_mcp(monkeypatch):
     names = {t["function"]["name"] for t in tools}
     assert "mcp__srv__echo" in names
     assert "list_profiles" in names
+
+
+def test_mcp_sdk_v2_snake_case_models_preserved(monkeypatch):
+    """Real mcp>=2.0 models expose snake_case `input_schema`, `structured_content`, and `is_error`."""
+    from mcp import types as mcp_types
+
+    _set_servers([{"name": "srv", "type": "http", "url": "https://h/mcp"}])
+
+    class _V2Session:
+        async def list_tools(self):
+            return mcp_types.ListToolsResult(
+                tools=[
+                    mcp_types.Tool(
+                        name="sum_two",
+                        description="Add two ints",
+                        input_schema={
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                            "required": ["a", "b"],
+                        },
+                    )
+                ]
+            )
+
+        async def call_tool(self, name, arguments):
+            if name == "fail_v2":
+                return mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type="text", text="v2 tool boom")],
+                    is_error=True,
+                )
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="42")],
+                structured_content={"sum": 42},
+                is_error=False,
+            )
+
+    def fake_run(server, factory, timeout=agent_mcp._CALL_TIMEOUT_S):
+        return asyncio.run(factory(_V2Session()))
+
+    monkeypatch.setattr(agent_mcp, "_run_async", fake_run)
+
+    schemas = agent_mcp.mcp_tool_schemas()
+    assert len(schemas) == 1
+    params = schemas[0]["function"]["parameters"]
+    assert "a" in params.get("properties", {}) and "b" in params.get("properties", {})
+
+    from moltskin.services.core.agent_tools import execute_agent_tool
+
+    ok_out = execute_agent_tool("mcp__srv__sum_two", {"a": 20, "b": 22})
+    assert ok_out["result"]["text"] == "42"
+    assert ok_out["result"]["structured"] == {"sum": 42}
+
+    with pytest.raises(AgentError, match="v2 tool boom"):
+        execute_agent_tool("mcp__srv__fail_v2", {})
+
