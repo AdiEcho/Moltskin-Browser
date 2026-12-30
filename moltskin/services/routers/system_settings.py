@@ -579,7 +579,10 @@ def engine():
     }
 
 
-_PUBLIC_SETTINGS_KEYS = frozenset(config.DEFAULTS) | {"widevine_auto_migrated_notice"}
+# `agent_*` keys are reserved for the internal Side Agent vault namespace and must never leak
+# via GET /settings; agent_mcp_servers entries may carry URL-query credentials / stdio env secrets,
+# so it is writable via PUT (config.DEFAULTS) but deliberately excluded from the public read allowlist.
+_PUBLIC_SETTINGS_KEYS = (frozenset(config.DEFAULTS) | {"widevine_auto_migrated_notice"}) - {"agent_mcp_servers"}
 
 
 def _can_read_admin_settings_secrets(request: Request | None) -> bool:
@@ -783,6 +786,16 @@ def put_settings(request: Request, payload: dict[str, Any]):
                 422,
                 detail={"code": "INVALID_API_ALLOW_LAN", "message": "api_allow_lan 必须为布尔值（true / false）"},
             )
+    if "agent_mcp_servers" in payload:
+        from ..core import agent_mcp
+
+        try:
+            payload["agent_mcp_servers"] = agent_mcp.validate_and_encrypt_servers(payload["agent_mcp_servers"])
+        except ValueError as exc:
+            raise HTTPException(
+                422,
+                detail={"code": "INVALID_AGENT_MCP_SERVERS", "message": str(exc)},
+            ) from exc
     allowed = set(config.DEFAULTS)
     for key, value in payload.items():
         if key in allowed:
@@ -809,6 +822,10 @@ def put_settings(request: Request, payload: dict[str, Any]):
             db.set_setting(key, value)
             if key in ("proxy_relay_mode", "proxy_relay_url"):
                 proxy_settings.clear_all_relay_hints()
+            elif key == "agent_mcp_servers":
+                from ..core import agent_mcp
+
+                agent_mcp.clear_schema_cache()
             if key == "widevine_cdm_mode":
                 db.set_setting("widevine_auto_migrated_notice", False)
             elif key == "background_resident":
