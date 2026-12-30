@@ -159,7 +159,11 @@ def validate_and_encrypt_servers(raw: Any) -> list[dict[str, Any]] | str:
 
 def configured_servers() -> list[dict[str, Any]]:
     """Return enabled MCP servers from settings, normalized (transparently decrypting vault strings)."""
-    servers = normalize_servers(db.get_setting("agent_mcp_servers", []))
+    try:
+        raw = db.get_setting("agent_mcp_servers", [])
+    except Exception:  # noqa: BLE001 - settings table may not be initialized yet
+        return []
+    servers = normalize_servers(raw)
     return [s for s in servers if s.get("enabled", True)]
 
 

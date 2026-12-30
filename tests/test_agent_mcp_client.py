@@ -556,3 +556,14 @@ def test_mcp_sdk_v2_snake_case_models_preserved(monkeypatch):
     with pytest.raises(AgentError, match="v2 tool boom"):
         execute_agent_tool("mcp__srv__fail_v2", {})
 
+
+def test_configured_servers_fails_safe_before_db_init():
+    """Calling get_active_agent_tools before db.init_db() must not raise OperationalError."""
+    agent_mcp.clear_schema_cache()
+    assert agent_mcp.configured_servers() == []
+    from moltskin.services.core.agent_tools_schema import get_active_agent_tools
+
+    tools = get_active_agent_tools()
+    assert any(t["function"]["name"] == "list_profiles" for t in tools)
+
+
